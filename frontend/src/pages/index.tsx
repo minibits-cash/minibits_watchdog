@@ -9,6 +9,7 @@ import {
 import { formatAge, formatSat } from '@/lib/format'
 import { StatusPill } from '@/components/StatusPill'
 import { BlockHeight } from '@/components/BlockHeight'
+import { ChainSourcePill } from '@/components/ChainSourcePill'
 import { StatTile } from '@/components/StatTile'
 import { ChartCard } from '@/components/ChartCard'
 import { AlertPanel } from '@/components/AlertPanel'
@@ -164,6 +165,7 @@ export default function Dashboard() {
             LND <StatusPill status={status?.latestLndStatus ?? null} /> mint{' '}
             <StatusPill status={status?.latestMintStatus ?? null} />
           </span>
+          <ChainSourcePill mint={observation?.mints?.[0]} />
           <BlockHeight
             tip={observation?.lnd?.blockHeight ?? null}
             syncedToChain={observation?.lnd?.syncedToChain ?? null}

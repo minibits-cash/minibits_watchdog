@@ -240,6 +240,24 @@ export const TABLE_ACCESS = `
  * would misclassify the second payment as unattributed and drop it out of the
  * mint's liabilities.
  */
+/**
+ * Which of these quote ids does the mint still have a row for?
+ *
+ * CDK v0.17.6 reports a `quote_id` per wallet transaction output, and the BDK
+ * wallet keeps that association in its OWN metadata — so it survives the quote
+ * being deleted from `mint_quote`. Attribution therefore cannot trust the id on
+ * its own: an operator correction that removed a quote would be undone, and the
+ * deposit re-booked as owed to a quote that no longer exists.
+ *
+ * The primary key, not the address. Cheaper than QUOTE_BY_ADDRESS and it asks
+ * the question directly.
+ */
+export const QUOTES_EXISTING = `
+    SELECT id
+    FROM mint_quote
+    WHERE id = ANY($1)
+`
+
 export const QUOTE_BY_ADDRESS = `
     SELECT id, request
     FROM mint_quote

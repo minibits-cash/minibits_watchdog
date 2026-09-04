@@ -31,6 +31,8 @@ import 'dotenv/config'
 import { config } from '../src/config'
 import { listAllWalletTransactions, closeMintRpcClient } from '../src/sources/mint/mintRpcClient'
 import prisma from '../src/utils/prismaClient'
+import { getMintPool, closeMintPool } from '../src/sources/mint/mintClient'
+import { QUOTES_EXISTING } from '../src/sources/mint/mintQueries'
 import { formatSat } from '../src/utils/money'
 
 if (!config.mintRpc.enabled) {
@@ -43,10 +45,26 @@ async function main() {
     const cached = await prisma.mintWalletTx.findMany()
     const byTxid = new Map(cached.map((c) => [c.txid, c]))
 
+    // The BDK wallet keeps its own address-to-quote metadata, so a quote deleted
+    // from mint_quote still comes back on the output. Trusting the id alone would
+    // silently undo an operator correction and re-book the deposit as owed.
+    const claimed = [...new Set(txs.flatMap((t) => t.outputs.map((o) => o.quoteId)))].filter(
+        (q): q is string => q !== null,
+    )
+    const existing = new Set(
+        claimed.length > 0
+            ? ((await getMintPool().query(QUOTES_EXISTING, [claimed])).rows as any[]).map((r) =>
+                  String(r.id),
+              )
+            : [],
+    )
+
     let agree = 0
     let disagree = 0
     let noData = 0
     let newlyAnswerable = 0
+    let dust = 0
+    let stale = 0
 
     console.log(
         `\n${txs.length} wallet transactions, ${cached.length} cached locally\n\n` +
@@ -67,20 +85,29 @@ async function main() {
         const localClass = local?.classification ?? 'not cached'
         const localQuote = local?.quoteId ?? null
 
+        const quoteGone = cdkQuote !== null && !existing.has(cdkQuote)
+
         let verdict: string
         if (tx.outputs.length === 0) {
             verdict = 'NO DATA'
             noData++
+        } else if (localClass === 'DUST') {
+            // Dust is classified by AMOUNT and attribution is orthogonal to it.
+            // CDK naming a quote here is not a conflict — it means a real user
+            // paid their own quote below the mint minimum, which CDK refuses per
+            // receive. The deposit is attributable and still uncreditable.
+            verdict = cdkQuote ? 'DUST · attributable' : 'DUST · no quote'
+            dust++
+        } else if (quoteGone) {
+            // CDK names a quote the mint no longer has. The watchdog is right and
+            // CDK's wallet metadata is stale.
+            verdict = `STALE QUOTE (local ${localClass})`
+            stale++
         } else if (localClass === 'PENDING' || localClass === 'not cached') {
             verdict = cdkQuote ? 'NEW → quote' : 'NEW → unattributed'
             newlyAnswerable++
         } else if (cdkQuote === localQuote) {
             verdict = 'AGREE'
-            agree++
-        } else if (cdkQuote === null && localClass === 'DUST') {
-            // Dust is classified by amount and never gets a quote, so CDK having
-            // nothing to say about it is agreement, not a conflict.
-            verdict = 'AGREE (dust)'
             agree++
         } else {
             verdict = `DISAGREE (local ${localClass} ${localQuote ?? '-'})`
@@ -100,9 +127,17 @@ async function main() {
 
     console.log('-'.repeat(108))
     console.log(
-        `\n  agree ${agree}   disagree ${disagree}   no data ${noData}   ` +
-            `newly answerable ${newlyAnswerable}\n`,
+        `\n  agree ${agree}   disagree ${disagree}   stale quote ${stale}   ` +
+            `dust ${dust}   no data ${noData}   newly answerable ${newlyAnswerable}\n`,
     )
+
+    if (stale > 0) {
+        console.log(
+            `${stale} transaction(s) carry a quote id the mint no longer has. Attribution\n` +
+                'must check the quote still exists, or an operator correction gets undone\n' +
+                'and the deposit is re-booked as owed. Not a blocker; a required check.\n',
+        )
+    }
 
     if (disagree > 0) {
         console.log(
@@ -127,5 +162,6 @@ main()
     })
     .finally(async () => {
         closeMintRpcClient()
+        await closeMintPool()
         await prisma.$disconnect()
     })

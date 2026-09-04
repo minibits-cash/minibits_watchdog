@@ -62,34 +62,6 @@ const mintEnabled = enabledSources.has('mint')
 const mintRpcHost = optional('MINT_RPC_HOST')
 const mintRpcEnabled = mintEnabled && mintRpcHost !== ''
 
-const bitcoinRpcUrl = optional('BITCOIN_RPC_URL')
-
-/**
- * Validated at boot, because the failure mode otherwise is silent and expensive.
- *
- * `enabled` is just "is the string non-empty", so a malformed URL leaves the
- * chain source switched ON while every request throws inside fetch. Deposits
- * then stay unclassified and are booked as owed. A missing scheme —
- * `10.7.1.33:8332` rather than `http://10.7.1.33:8332` — is the easy mistake,
- * and once cost a week of wrong reserve accounting plus manual SQL to unpick.
- * One second at startup is a better place to find out.
- */
-if (bitcoinRpcUrl !== '') {
-    try {
-        const parsed = new URL(bitcoinRpcUrl)
-        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-            throw new Error(`unsupported protocol "${parsed.protocol}"`)
-        }
-    } catch (e: any) {
-        console.error(
-            `FATAL: BITCOIN_RPC_URL is not a usable URL: ${String(e?.message ?? e)}\n` +
-                `       It needs a scheme — http://127.0.0.1:8332, not 127.0.0.1:8332.\n` +
-                `       Leave it empty to run without a chain source.`,
-        )
-        process.exit(1)
-    }
-}
-
 function requiredIf(enabled: boolean, name: string): string {
     return enabled ? required(name) : optional(name)
 }
@@ -223,28 +195,6 @@ export const config = {
      */
     mintOnchainMinReceiveSat: intVar('MINT_ONCHAIN_MIN_RECEIVE_SAT', 0),
 
-    /**
-     * bitcoind, used for exactly one question: which addresses did a given
-     * transaction pay?
-     *
-     * That separates a user paying an on-chain mint quote (a liability the mint
-     * owes ecash against) from the operator moving liquidity into the wallet
-     * (no liability at all) — a distinction CDK's wallet RPC cannot express,
-     * because it offers no join between transactions and addresses.
-     *
-     * Optional. Without it the collector infers the same thing from whether a
-     * payment row ever appears, which is conservative rather than wrong but
-     * takes an hour to settle instead of one block.
-     */
-    bitcoinRpc: {
-        enabled: bitcoinRpcUrl !== '',
-        url: bitcoinRpcUrl,
-        user: optional('BITCOIN_RPC_USER'),
-        password: optional('BITCOIN_RPC_PASSWORD'),
-        /** Path to bitcoind's .cookie. Takes precedence over user/password. */
-        cookiePath: optional('BITCOIN_RPC_COOKIE'),
-        timeoutMs: intVar('BITCOIN_RPC_TIMEOUT_MS', 5_000),
-    },
 
     collect: {
         intervalMs: intVar('COLLECT_INTERVAL_MS', 300_000),
@@ -324,17 +274,6 @@ export const config = {
         )
         process.exit(1)
     }
-    if (
-        config.bitcoinRpc.enabled &&
-        !config.bitcoinRpc.cookiePath &&
-        (config.bitcoinRpc.user === '' || config.bitcoinRpc.password === '')
-    ) {
-        console.error(
-            'FATAL: BITCOIN_RPC_URL is set but no credentials are. Provide BITCOIN_RPC_USER and ' +
-                'BITCOIN_RPC_PASSWORD, or BITCOIN_RPC_COOKIE pointing at bitcoind\'s .cookie file.',
-        )
-        process.exit(1)
-    }
     if (set.length > 0 && !config.mintRpc.enabled) {
         console.error(
             'FATAL: mint RPC TLS is configured but MINT_RPC_HOST is empty, so the endpoint ' +
@@ -406,11 +345,6 @@ export function startupBanner(): string {
                 : '(not configured)'
         }`,
         `  mint on-chain    : ${config.mintRpc.enabled ? 'BDK wallet balance (measured)' : 'CDK ledger estimate (interim)'}`,
-        `  chain source     : ${
-            config.bitcoinRpc.enabled
-                ? `${config.bitcoinRpc.url} (${config.bitcoinRpc.cookiePath ? 'cookie' : 'user/pass'}) — deposits classified on arrival`
-                : '(not configured) — deposits classified by inference'
-        }`,
         `  collect interval : ${config.collect.intervalMs / 1000}s`,
         `  notifiers        : ${
             [config.notifiers.ntfy ? 'ntfy' : null, config.notifiers.email ? 'email' : null]

@@ -3,7 +3,7 @@ import { config } from '../../config'
 import { log } from '../../services/logService'
 import { getMintPool } from './mintClient'
 import {
-    QUOTE_BY_ADDRESS,
+    QUOTES_EXISTING,
     PAYMENTS_BOOKED_BY_TXID,
     PAYMENTS_BOOKED_BY_TXID_PORTABLE,
     DB_COLLATION,
@@ -13,7 +13,6 @@ import {
     listWalletTransactionPage,
     MintWalletTx,
 } from './mintRpcClient'
-import { txDetails, chainTip, isTransportFailure } from '../chain/bitcoinRpcClient'
 
 /**
  * Classifies movements of the mint's BDK wallet, and measures the one quantity
@@ -42,14 +41,6 @@ import { txDetails, chainTip, isTransportFailure } from '../chain/bitcoinRpcClie
  * side moves with it. That is the whole point of the wallet basis and it is
  * preserved.
  */
-
-/**
- * Classification is only attempted for confirmed transactions, so an unconfirmed
- * one is not an error — it simply has no block to be looked up in yet, and its
- * value is not in `trusted_spendable` either. Retries are bounded so a
- * permanently unresolvable transaction cannot burn a chain lookup every tick.
- */
-const MAX_CLASSIFY_ATTEMPTS = 12
 
 /**
  * An uncredited deposit is NEVER released to own capital on a timer.
@@ -161,14 +152,6 @@ export interface OnchainDepositReading {
      */
     uncredited: UncreditedDeposit[]
     error: string | null
-    /**
-     * Why the chain source is unusable this tick, or null when it is fine.
-     *
-     * Reported UNCONDITIONALLY when bitcoind is configured, not only when there
-     * was something to classify — see chainTip(). `mint_chain_source_unreachable`
-     * reads it out of the mint snapshot's `raw`.
-     */
-    chainSourceError: string | null
 }
 
 const EMPTY: OnchainDepositReading = {
@@ -183,16 +166,18 @@ const EMPTY: OnchainDepositReading = {
     movements: [],
     uncredited: [],
     error: null,
-    chainSourceError: null,
 }
 
 export async function collectOnchainDeposits(): Promise<OnchainDepositReading> {
     if (!config.mintRpc.enabled) return EMPTY
 
     let error: string | null = null
+    let fetched: MintWalletTx[] = []
 
     try {
-        await cacheTransactions(await fetchWalletTransactions())
+        const txs = await fetchWalletTransactions()
+        await cacheTransactions(txs)
+        fetched = txs
     } catch (e: any) {
         // NOT fatal, and specifically NOT a reason to return zero.
         //
@@ -207,32 +192,20 @@ export async function collectOnchainDeposits(): Promise<OnchainDepositReading> {
         error = String(e?.message ?? e)
     }
 
-    // Liveness first, so a dead chain source is reported even on a tick with
-    // nothing to classify. Cheap enough to be unconditional: one integer.
-    let chainSourceError: string | null = null
-    if (config.bitcoinRpc.enabled) {
-        try {
-            await chainTip()
-        } catch (e: any) {
-            chainSourceError = String(e?.message ?? e)
-            log.warn('[onchainDeposits] chain source unreachable', { message: chainSourceError })
-        }
-    }
-
-    // Dust first, and deliberately before the chain lookups: it is decided by
-    // amount alone, so it needs no chain source at all and it saves a lookup on
-    // every deposit that turns out to be uncreditable anyway.
+    // Dust first, and deliberately before attribution: it is decided by amount
+    // alone, and a sub-minimum deposit stays uncreditable no matter which quote
+    // it names. Verified on live data — every DUST row the wallet reports also
+    // carries a quote_id, because a real user paid their own quote below the
+    // mint's minimum and CDK refused it per receive.
     await classifyDust()
 
-    // Both work from the cache and the mint database, so they still make
-    // progress when the wallet RPC is the thing that is down.
-    // Skipped outright when the probe already failed: every call would fail the
-    // same way, and the point of the transport carve-out below is that such
-    // failures must not consume the per-deposit attempt budget.
-    if (chainSourceError === null) await classifyPending()
+    // Attribution from the wallet's own view. Nothing to do when the poll above
+    // failed: there are no transactions in hand, and the cache is already
+    // classified as far as it can be.
+    if (fetched.length > 0) await classifyFromWallet(fetched)
     await refreshCreditedStatus()
 
-    return { ...(await summarise()), error, chainSourceError }
+    return { ...(await summarise()), error }
 }
 
 /**
@@ -252,16 +225,28 @@ export async function collectOnchainDeposits(): Promise<OnchainDepositReading> {
  * Costs one call in the ordinary case, which is every tick after the first.
  */
 async function fetchWalletTransactions(): Promise<MintWalletTx[]> {
-    const cached = await prisma.mintWalletTx.count()
+    const [cached, unclassified] = await Promise.all([
+        prisma.mintWalletTx.count(),
+        prisma.mintWalletTx.count({ where: { classification: 'PENDING' } }),
+    ])
+
     const page = await listWalletTransactionPage()
 
     // `>=` rather than `===`: the cache is append-only and the wallet's own list
     // need not be, so holding more than it reports is not a reason to refetch.
-    if (cached >= page.total) return page.transactions
+    //
+    // Unclassified rows force a full fetch too, because attribution now comes
+    // from the transaction list rather than from a chain lookup keyed on a cached
+    // row — a PENDING deposit older than one page would otherwise never be shown
+    // to the classifier again. It self-limits: once the backlog clears, nothing
+    // is PENDING and the steady state is one page per tick.
+    if (cached >= page.total && unclassified === 0) return page.transactions
 
-    log.info('[onchainDeposits] rebuilding wallet transaction cache', {
+    log.info('[onchainDeposits] fetching full wallet transaction history', {
         cached,
         walletTotal: page.total,
+        unclassified,
+        reason: cached < page.total ? 'cache behind wallet' : 'unclassified deposits',
     })
     return await listAllWalletTransactions()
 }
@@ -322,128 +307,114 @@ async function classifyDust(): Promise<void> {
 }
 
 /**
- * Resolve PENDING transactions to MINT_QUOTE or UNATTRIBUTED using the chain.
+ * Attribute deposits from the wallet's own view of each transaction.
  *
- * Only inbound transactions are classified. An outbound one is the mint spending
- * its own funds — a melt — and carries no incoming liability to attribute, so
- * spending a chain lookup on it would buy nothing.
+ * CDK v0.17.6 reports `quote_id` per non-change output, so attribution is a
+ * field read rather than an inference: no chain source, no address join, no
+ * per-deposit attempt budget, and no prune horizon bounding how far back a
+ * deposit can still be classified.
+ *
+ * ── Why the quote must be checked for existence ──────────────────────────────
+ *
+ * The BDK wallet keeps its address-to-quote association in its OWN metadata, so
+ * a quote deleted from `mint_quote` still comes back on the output and does not
+ * age out. Trusting the id alone would silently undo an operator correction and
+ * re-book the deposit as owed to a quote that no longer exists — which on this
+ * mint would have resurrected a 9,900,000 sat liability that was removed at the
+ * source. Confirmed against live data: of 102 wallet transactions, exactly one
+ * carries such an id.
+ *
+ * Absence of `quote_id` therefore means UNATTRIBUTED — operator liquidity, owed
+ * to nobody — and so does a quote the mint no longer has.
+ *
+ * ── The one thing that must never be inferred here ───────────────────────────
+ *
+ * An EMPTY `outputs` list is not evidence of anything. proto3 drops unknown
+ * fields, so a mint older than v0.17.6 is indistinguishable from a transaction
+ * with no non-change outputs. Reading empty as "no quote" would book every
+ * user's deposit as the operator's own capital. Such rows stay PENDING, which
+ * summarise() reports as awaiting credit — owed, the safe direction.
  */
-async function classifyPending(): Promise<void> {
-    if (!config.bitcoinRpc.enabled) return
-
-    const since = new Date(Date.now() - ACTIVE_WINDOW_SEC * 1000)
-
+async function classifyFromWallet(txs: MintWalletTx[]): Promise<void> {
     const pending = await prisma.mintWalletTx.findMany({
-        where: {
-            classification: 'PENDING',
-            confirmationHeight: { not: null },
-            classifyAttempts: { lt: MAX_CLASSIFY_ATTEMPTS },
-            // Uncredited deposits are exempt from the window, matching the
-            // exemption in summarise(). Without it the two disagreed: a deposit
-            // older than ACTIVE_WINDOW_SEC still counted as a liability but could
-            // never be classified out of that state again. A chain source
-            // unreachable for a week would have left every deposit from that week
-            // permanently PENDING, and therefore permanently owed, even after
-            // bitcoind came back.
-            OR: [{ firstObservedAt: { gte: since } }, { sentSat: 0n, creditedAt: null }],
-        },
-        orderBy: { firstObservedAt: 'asc' },
+        where: { classification: 'PENDING' },
+        select: { txid: true },
     })
 
     if (pending.length === 0) return
 
-    for (const tx of pending) {
-        try {
-            const { outputs, inputTxids } = await txDetails(tx.txid, tx.confirmationHeight!)
+    const open = new Set(pending.map((p) => p.txid))
+    const todo = txs.filter((t) => open.has(t.txid))
+    if (todo.length === 0) return
 
-            // Outgoing: the mint spending its own funds. Nothing to attribute on
-            // the incoming side, but its INPUTS are the evidence of a dusted
-            // UTXO being co-spent, so they are recorded rather than discarded.
-            if (tx.sentSat !== 0n) {
-                await prisma.mintWalletTx.update({
-                    where: { txid: tx.txid },
-                    data: {
-                        classification: 'OUTGOING',
-                        inputTxids,
-                        classifiedAt: new Date(),
-                        classifyError: null,
-                        classifyAttempts: { increment: 1 },
-                    },
-                })
-                continue
-            }
+    // One query for every quote the wallet names, rather than one per deposit.
+    const claimed = [
+        ...new Set(todo.flatMap((t) => t.outputs.map((o) => o.quoteId))),
+    ].filter((q): q is string => q !== null)
 
-            const addresses = outputs.map((o) => o.address).filter((a): a is string => a !== null)
+    const existing = new Set(
+        claimed.length > 0
+            ? ((await getMintPool().query(QUOTES_EXISTING, [claimed])).rows as any[]).map((r) =>
+                  String(r.id),
+              )
+            : [],
+    )
 
-            const quotes =
-                addresses.length > 0
-                    ? await getMintPool().query(QUOTE_BY_ADDRESS, [addresses])
-                    : { rows: [] as any[] }
+    for (const tx of todo) {
+        // Inputs are recorded for every transaction, not just outgoing ones:
+        // they are the evidence of a dusted UTXO being co-spent, and the wallet
+        // now supplies them without a chain lookup.
+        const inputTxids = [...new Set(tx.inputs.map((i) => i.txid))].filter((t) => t !== '')
 
-            const byAddress = new Map<string, string>(
-                (quotes.rows as any[]).map((r) => [String(r.request), String(r.id)]),
-            )
-
-            const hit = outputs.find((o) => o.address && byAddress.has(o.address))
-
+        if (tx.sentMsat !== 0n) {
             await prisma.mintWalletTx.update({
                 where: { txid: tx.txid },
-                data: hit
-                    ? {
-                          classification: 'MINT_QUOTE',
-                          quoteId: byAddress.get(hit.address!)!,
-                          matchedAddress: hit.address,
-                          matchedVout: hit.vout,
-                          classifiedAt: new Date(),
-                          classifyError: null,
-                          classifyAttempts: { increment: 1 },
-                      }
-                    : {
-                          classification: 'UNATTRIBUTED',
-                          classifiedAt: new Date(),
-                          classifyError: null,
-                          classifyAttempts: { increment: 1 },
-                      },
+                data: {
+                    classification: 'OUTGOING',
+                    inputTxids,
+                    classifiedAt: new Date(),
+                },
             })
-
-            log.info('[onchainDeposits] classified', {
-                txid: tx.txid,
-                classification: hit ? 'MINT_QUOTE' : 'UNATTRIBUTED',
-                quoteId: hit ? byAddress.get(hit.address!) : undefined,
-                receivedSat: (tx.receivedSat / 1000n).toString(),
-            })
-        } catch (e: any) {
-            const message = String(e?.message ?? e)
-
-            // A failure that never reached bitcoind is not evidence about THIS
-            // transaction, so it must not consume its attempt budget. Charging
-            // it turns an outage into permanent data loss: once a deposit hits
-            // MAX_CLASSIFY_ATTEMPTS it drops out of the query above for good and
-            // stays booked as a liability, which no amount of fixing bitcoind
-            // afterwards can undo — it takes manual SQL. A scheme-less
-            // BITCOIN_RPC_URL did exactly this to 18 deposits in one hour.
-            //
-            // Every remaining deposit this tick would fail identically, so the
-            // loop stops rather than logging the same outage once per row.
-            if (isTransportFailure(e)) {
-                await prisma.mintWalletTx.update({
-                    where: { txid: tx.txid },
-                    data: { classifyError: message },
-                })
-                log.warn('[onchainDeposits] chain source unreachable, classification deferred', {
-                    txid: tx.txid,
-                    message,
-                    note: 'attempt budget deliberately not charged',
-                })
-                return
-            }
-
-            await prisma.mintWalletTx.update({
-                where: { txid: tx.txid },
-                data: { classifyError: message, classifyAttempts: { increment: 1 } },
-            })
-            log.warn('[onchainDeposits] classification failed', { txid: tx.txid, message })
+            continue
         }
+
+        // See the header: empty is ambiguous, so it is left PENDING rather than
+        // resolved in the direction that suits the mint.
+        if (tx.outputs.length === 0) continue
+
+        const hit = tx.outputs.find((o) => o.quoteId !== null && existing.has(o.quoteId))
+        const stale = tx.outputs.find((o) => o.quoteId !== null && !existing.has(o.quoteId))
+
+        await prisma.mintWalletTx.update({
+            where: { txid: tx.txid },
+            data: hit
+                ? {
+                      classification: 'MINT_QUOTE',
+                      quoteId: hit.quoteId,
+                      matchedAddress: hit.address,
+                      matchedVout: hit.vout,
+                      inputTxids,
+                      classifiedAt: new Date(),
+                  }
+                : {
+                      classification: 'UNATTRIBUTED',
+                      inputTxids,
+                      classifiedAt: new Date(),
+                  },
+        })
+
+        log.info('[onchainDeposits] classified', {
+            txid: tx.txid,
+            classification: hit ? 'MINT_QUOTE' : 'UNATTRIBUTED',
+            quoteId: hit?.quoteId,
+            receivedSat: (tx.receivedMsat / 1000n).toString(),
+            ...(hit === undefined && stale !== undefined
+                ? {
+                      staleQuoteId: stale.quoteId,
+                      note: 'wallet names a quote the mint no longer has — treated as unattributed',
+                  }
+                : {}),
+        })
     }
 }
 
@@ -665,6 +636,5 @@ async function summarise(): Promise<OnchainDepositReading> {
         uncredited,
         error: null,
         // Both filled in by the caller, which knows how the reads went.
-        chainSourceError: null,
-    }
+        }
 }

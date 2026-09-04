@@ -49,6 +49,29 @@ scripts/          Read-only SQL for inspecting the mint database.
 Requires Node 24, **yarn 1.x (classic)**, and a Postgres instance for the watchdog's own
 data — separate from the mint's.
 
+### Minimum CDK version: v0.17.6
+
+On-chain deposit attribution reads `quote_id` from `WalletTransaction.outputs`, which
+that release added. Older mints do not send the field.
+
+The failure is safe but **silent**, and worth understanding before pointing this at an
+older mint. proto3 drops unknown fields on decode, so an older mint is indistinguishable
+from a transaction with no non-change outputs — the collector cannot tell them apart and
+deliberately does not guess. Such deposits stay `PENDING`, which is reported as awaiting
+credit: the mint is assumed to owe the value. Reserves stay correct and no false
+shortfall is possible, but operator liquidity sits in the liabilities and own capital
+reads low for as long as it holds.
+
+`yarn --cwd backend probe:wallet-attribution` distinguishes the two. A non-zero **no
+data** count on a mint you believe is current means the vendored proto is stale — re-diff
+`backend/proto/cdk-mint-wallet.proto` against `crates/cdk-mint-rpc/src/proto/wallet.proto`.
+
+The floor is effectively v0.17.6 either way: `WalletService` itself — balance,
+transaction history, addresses — arrived one release earlier in **v0.17.5**, so a mint
+old enough to lack `quote_id` is at most one release away from lacking the whole endpoint.
+Below that the collector falls back to the LEDGER basis (see [On-chain reserves: two
+bases](#on-chain-reserves-two-bases)). The mint-database side has no version floor.
+
 `backend/yarn.lock` and `frontend/yarn.lock` are committed; `package-lock.json` is
 gitignored.
 
@@ -152,7 +175,6 @@ Everything is documented inline in `backend/.env.example`. The options most wort
 | `COLD_STORAGE_RESERVES` | Operator-declared reserves held outside the node. Treated as a declared movement and excluded from drift. |
 | `PROVABLY_UNSPENDABLE_ECASH` | Operator-declared issued ecash that can never be redeemed. Added to own capital rather than deducted from ecash issued. Excluded from drift. |
 | `MINT_RPC_HOST` | CDK management gRPC. Enables the WALLET basis for on-chain reserves (below). |
-| `BITCOIN_RPC_URL` | Chain source for on-chain deposit attribution and co-spend detection. |
 | `MINT_ONCHAIN_MIN_RECEIVE_SAT` | Must match the mint's `[bdk] min_receive_amount_sat`. Deposits below it are booked to own capital. |
 | `INFLIGHT_MELT_MAX_AGE_SEC` | 24h. Beyond this an in-flight melt is no longer subtracted on the LEDGER basis. |
 | `HEARTBEAT_URL` | Optional. Log markers work without it. |
@@ -206,9 +228,14 @@ Value entering the wallet is one of three things:
 | **B** | Operator, from outside the monitored perimeter | none | raises own capital |
 | **C** | Operator, from the monitored LND on-chain wallet | none | nets to zero across the two pools, less fee |
 
-CDK's wallet RPC cannot tell them apart, so `BITCOIN_RPC_URL` supplies the join: one
-`getrawtransaction` gives the output addresses, matched against `mint_quote.request`. A
-match is **A**; no match is **B/C**, which never touches unclaimed.
+CDK reports a `quote_id` on each non-change wallet transaction output (v0.17.6+, see
+[Setup](#minimum-cdk-version-v0176)), so the join comes from the mint itself. A quote id **that the mint still has a row for** is
+**A**; an absent id is **B/C**, which never touches unclaimed.
+
+The existence check is not defensive padding. The BDK wallet keeps its address-to-quote
+association in its own metadata, so a quote deleted from `mint_quote` — an operator
+correcting a mis-sent deposit — still comes back on the output and never ages out.
+Trusting the id alone would undo the correction and re-book the deposit as owed.
 
 Deposits below `MINT_ONCHAIN_MIN_RECEIVE_SAT` are never credited by CDK and are booked
 straight to own capital. They are tracked as a live set, so if CDK does credit one it
@@ -233,7 +260,7 @@ legitimately stops owing them is a keyset phase-out, declared through
 | `backend/scripts/run-sql.mjs` | Runs a single-statement `.sql` file through the app's read-only path. |
 | `backend/scripts/probe-lnd.ts` | `yarn probe:lnd` — reads LND through the real collector code path. |
 | `backend/scripts/probe-mint-rpc.ts` | `yarn probe:mint-rpc` — BDK wallet balance beside the ledger estimate. |
-| `backend/scripts/probe-wallet-attribution.ts` | `yarn probe:wallet-attribution` — checks CDK's per-output `quote_id` (v0.17.6+) against the chain-derived classifications. Decides whether bitcoind can be dropped. |
+| `backend/scripts/probe-wallet-attribution.ts` | `yarn probe:wallet-attribution` — cross-checks CDK's per-output `quote_id` against the stored classifications. Flags quote ids the mint no longer has. |
 | `backend/scripts/backfill-onchain.mjs` | One-off. Repairs history after a change to what `Reserves` includes. Dry-run by default. |
 | `backend/scripts/reset-data.ts` | `yarn reset:data` — clear gathered data and/or reseed rule defaults. Dry-run by default. |
 | `backend/scripts/check-funding-address.ts` | `yarn check-funding-address <addr>` — pre-flight before sending operator liquidity to the mint's wallet. |
@@ -252,7 +279,7 @@ What a reset reconstructs on the following ticks:
 | Reserve balances | Immediately — read live from LND and the wallet |
 | `unclaimed`, ledger estimate | Fully — accumulator watermarks restart at 0, so on-chain quote discovery rescans from genesis |
 | Wallet transaction cache | Fully — the build paginates when it is behind the wallet's reported total, rather than taking one page |
-| Deposit classification | Only for blocks **above bitcoind's prune horizon** (~39 days at defaults) |
+| Deposit classification | Fully — attribution comes from the wallet's own transaction list, at any age |
 
 Two things do not come back, and both are history rather than state: the
 observation series behind the charts and delta windows, and alert history.
@@ -260,10 +287,10 @@ Drift rules need two observations and a full window before they mean anything
 again, so expect a warm-up period. Clearing `AlertState` also means any condition
 still true re-fires and re-notifies on the next tick.
 
-The one real constraint is the prune horizon. A deposit confirmed in a block
-bitcoind no longer has cannot be classified, so it returns as `PENDING` — and an
-uncredited inbound deposit in that state is counted as owed. Check that the
-oldest uncredited deposit is inside the horizon before resetting.
+There is no longer an age constraint. Attribution used to come from bitcoind, which
+bounded it at the prune horizon (~39 days) and made a deposit older than that
+permanently `PENDING` — and an uncredited inbound deposit in that state is counted as
+owed. Since CDK reports the quote per output, a reset reclassifies the whole history.
 
 ## Before trusting reserve figures in production
 
@@ -275,7 +302,7 @@ oldest uncredited deposit is inside the horizon before resetting.
 
 ## Rules
 
-23 rules, all tunable at runtime without a redeploy — see [Editing rule
+22 rules, all tunable at runtime without a redeploy — see [Editing rule
 configuration](#editing-rule-configuration). Logic lives in `backend/src/rules/`; only the
 thresholds live in the database.
 
@@ -312,7 +339,6 @@ Only evaluated when `MINT_RPC_HOST` is set; they return "not evaluable" otherwis
 | Rule | Severity | for | Kind | Fires when |
 |---|---|---|---|---|
 | `mint_wallet_rpc_unreachable` | CRITICAL | 3 | state | The wallet balance could not be read. No reconciliation row is written while it holds, so reserve drift is not being evaluated |
-| `mint_chain_source_unreachable` | CRITICAL | 3 | state | bitcoind could not be reached. Deposits cannot be attributed to a quote while it holds, so any that arrive are counted as owed. Only evaluated when `BITCOIN_RPC_URL` is set; classification attempt budgets are not consumed, so it self-heals |
 | `mint_wallet_ledger_divergence` | WARNING | 3 | state | The wallet-versus-ledger gap moved more than `thresholdSat` (50,000) over `windowHours` (24). Deposits awaiting credit, dust and operator liquidity are all subtracted, so the gap starts at zero and is unaffected by a deposit being reclassified |
 | `mint_wallet_sync` | WARNING / CRITICAL | 3 | state | The wallet is more than `maxBlocksBehind` (6) behind LND's height, or on a network other than `expectedNetwork` (CRITICAL) |
 
@@ -324,7 +350,7 @@ Only evaluated when `MINT_RPC_HOST` is set; they return "not evaluable" otherwis
 | `mint_onchain_large_melt` | INFO | 1 | event | A net outflow exceeds `fractionPct` (20) of the pre-movement balance. Keyed on the transaction |
 | `mint_onchain_deposit_unattributed` | WARNING | 1 | event | A confirmed deposit paid no mint quote address. The mint owes no ecash for it, so it is excluded from unclaimed |
 | `mint_onchain_dust_deposit` | WARNING | 1 | event | A confirmed deposit below `MINT_ONCHAIN_MIN_RECEIVE_SAT`, which CDK can never credit. Fires once on arrival |
-| `mint_onchain_dust_cospent` | WARNING | 1 | event | The wallet spent a deposit it never credited, linking every co-input address to the mint via common-input-ownership. Needs `BITCOIN_RPC_URL` |
+| `mint_onchain_dust_cospent` | WARNING | 1 | event | The wallet spent a deposit it never credited, linking every co-input address to the mint via common-input-ownership |
 
 ### Reconciliation
 

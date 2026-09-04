@@ -23,7 +23,6 @@ import { readWalletBalance, closeMintRpcClient } from '../src/sources/mint/mintR
 import { MintSource } from '../src/sources/mint/mintSource'
 import { closeMintPool } from '../src/sources/mint/mintClient'
 import { collectOnchainDeposits } from '../src/sources/mint/onchainDeposits'
-import { chainInfo } from '../src/sources/chain/bitcoinRpcClient'
 import { formatSat } from '../src/utils/money'
 
 if (!config.mintRpc.enabled) {
@@ -133,28 +132,6 @@ try {
                     '    They are harmless while they sit. They stop being harmless when the wallet\n' +
                     '    spends them alongside its own UTXOs, which links those addresses together.',
             )
-        }
-
-        if (!config.bitcoinRpc.enabled) {
-            console.log(
-                '\n  ⚠ BITCOIN_RPC_URL is not set. Deposits cannot be attributed to a mint quote,\n' +
-                    '    so each counts as unclaimed until the mint books it or 24h passes. That is\n' +
-                    '    the conservative direction and cannot cause a false shortfall, but operator\n' +
-                    "    liquidity sits in the mint's liabilities meanwhile — and co-spend detection\n" +
-                    '    is off entirely, since it needs transaction inputs. Set BITCOIN_RPC_URL.',
-            )
-        } else {
-            try {
-                const info = await chainInfo()
-                console.log(
-                    `\n  bitcoind OK — chain ${info.chain}, height ${info.blocks}` +
-                        (info.pruned ? ' (PRUNED)' : '') +
-                        '. Deposits are attributed from their own output addresses.',
-                )
-            } catch (e: any) {
-                failed = true
-                console.error(`\n  bitcoind FAILED: ${String(e?.message ?? e)}`)
-            }
         }
 
         await closeMintPool()

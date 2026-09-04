@@ -96,19 +96,6 @@ export interface MintSnapshot {
   keysetsTotal: number
   keysetBreakdown: KeysetRow[] | null
 
-  /**
-   * The source payload, as persisted. Only the fields the dashboard actually
-   * reads are declared — the rest stays untyped on purpose, so widening what the
-   * collector records does not drag the frontend along with it.
-   */
-  raw: {
-    chainSource?: {
-      /** Absent when bitcoind is not configured on this deployment. */
-      configured?: boolean
-      ok?: boolean
-      error?: string | null
-    }
-  } | null
 }
 
 export interface Reconciliation {

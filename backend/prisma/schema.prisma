@@ -570,9 +570,11 @@ model MintWalletTx {
   /// the database's collation ordering punctuation the way we assume.
   matchedVout    Int?
   classifiedAt   DateTime?
+  /// Unused since attribution moved to CDK's per-output `quote_id` (v0.17.6).
+  /// Kept so the column can be dropped in its own migration rather than as a
+  /// side effect of the logic change — a code rollback should not need a schema
+  /// rollback with it.
   classifyError  String?
-  /// Bounded so a permanently unlookup-able transaction cannot be retried every
-  /// tick forever.
   classifyAttempts Int @default(0)
 
   /// Set once CDK has booked a payment for matchedVout. Until then the value is

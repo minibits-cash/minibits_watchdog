@@ -233,6 +233,7 @@ legitimately stops owing them is a keyset phase-out, declared through
 | `backend/scripts/run-sql.mjs` | Runs a single-statement `.sql` file through the app's read-only path. |
 | `backend/scripts/probe-lnd.ts` | `yarn probe:lnd` — reads LND through the real collector code path. |
 | `backend/scripts/probe-mint-rpc.ts` | `yarn probe:mint-rpc` — BDK wallet balance beside the ledger estimate. |
+| `backend/scripts/probe-wallet-attribution.ts` | `yarn probe:wallet-attribution` — checks CDK's per-output `quote_id` (v0.17.6+) against the chain-derived classifications. Decides whether bitcoind can be dropped. |
 | `backend/scripts/backfill-onchain.mjs` | One-off. Repairs history after a change to what `Reserves` includes. Dry-run by default. |
 | `backend/scripts/reset-data.ts` | `yarn reset:data` — clear gathered data and/or reseed rule defaults. Dry-run by default. |
 | `backend/scripts/check-funding-address.ts` | `yarn check-funding-address <addr>` — pre-flight before sending operator liquidity to the mint's wallet. |

@@ -9,6 +9,12 @@
 //
 // If a field is added upstream, this file goes stale silently: proto3 skips
 // unknown fields on decode. Re-diff it after a CDK upgrade.
+//
+// Last diffed against CDK v0.17.6, which added WalletTransaction.inputs and
+// .outputs. NOT vendored from that release: CreateDepositAddress. It is a write
+// — it derives and reveals an address — and the whole point of vendoring only
+// WalletService's read methods is that a write cannot be called by accident.
+// Operator deposit addresses are generated with cdk-mint-cli, not from here.
 
 syntax = "proto3";
 
@@ -54,9 +60,35 @@ message ListTransactionsRequest {
     uint32 offset = 2;
 }
 
+message WalletTransactionInput {
+    // Previous outpoint transaction ID in display encoding.
+    string txid = 1;
+    // Previous outpoint output index.
+    uint32 vout = 2;
+    // Value of the previous output, when known to the wallet.
+    optional uint64 amount_sat = 3;
+    // Address of the previous output, when it belongs to the wallet.
+    optional string address = 4;
+}
+
+message WalletTransactionOutput {
+    // Transaction output index.
+    uint32 vout = 1;
+    // Bitcoin address in network-specific display encoding.
+    string address = 2;
+    // Output value in satoshis.
+    uint64 amount_sat = 3;
+    // Quote associated with this output, when managed by the payment backend.
+    optional string quote_id = 4;
+}
+
 message WalletTransaction {
     // Transaction ID in display encoding.
     string txid = 1;
+    // Inputs spent by this transaction, in input order.
+    repeated WalletTransactionInput inputs = 10;
+    // Non-change payment outputs in transaction output order.
+    repeated WalletTransactionOutput outputs = 9;
     // Value sent to wallet scripts, including change.
     uint64 received_sat = 2;
     // Value consumed from wallet inputs.

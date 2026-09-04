@@ -86,6 +86,20 @@ interface RawBalance {
     synced_height: number
 }
 
+interface RawTxOutput {
+    vout?: number
+    address?: string
+    amount_sat?: string
+    quote_id?: string
+}
+
+interface RawTxInput {
+    txid?: string
+    vout?: number
+    amount_sat?: string
+    address?: string
+}
+
 interface RawTx {
     txid: string
     received_sat: string
@@ -95,6 +109,8 @@ interface RawTx {
     confirmation_height?: number
     confirmation_time?: string
     first_seen?: string
+    outputs?: RawTxOutput[]
+    inputs?: RawTxInput[]
 }
 
 interface RawTxList {
@@ -261,6 +277,30 @@ export async function readWalletBalance(): Promise<MintWalletBalance> {
     }
 }
 
+/**
+ * One non-change output, as the wallet sees it.
+ *
+ * `quoteId` is the field that matters: CDK states, per output, which mint quote
+ * the payment belongs to. That is the whole question the bitcoind path exists to
+ * answer, answered by the system that actually knows — and answered for outputs
+ * whose funding block is long since pruned.
+ */
+export interface WalletTxOutput {
+    vout: number
+    address: string
+    amountMsat: bigint
+    /** Null when the output funds no quote — operator liquidity, or change. */
+    quoteId: string | null
+}
+
+/** One spent outpoint. `address` is present only when the input was ours. */
+export interface WalletTxInput {
+    txid: string
+    vout: number
+    amountMsat: bigint | null
+    address: string | null
+}
+
 export interface MintWalletTx {
     txid: string
     /** msat, like every other amount once past this edge. */
@@ -269,6 +309,15 @@ export interface MintWalletTx {
     balanceDeltaMsat: bigint
     confirmationHeight: number | null
     confirmationTime: number | null
+    /**
+     * CDK v0.17.6 and later. EMPTY IS AMBIGUOUS on an older mint: proto3 drops
+     * unknown fields silently, so a mint that predates these fields is
+     * indistinguishable from a transaction that genuinely has no non-change
+     * outputs. Anything deciding a liability on this must check the mint version
+     * or keep a fallback, never read empty as "no quote".
+     */
+    outputs: WalletTxOutput[]
+    inputs: WalletTxInput[]
 }
 
 /** cdk-mintd rejects anything larger with INVALID_ARGUMENT. */
@@ -322,6 +371,21 @@ export async function listWalletTransactionPage(
             balanceDeltaMsat: BigInt(t.balance_delta_sat ?? 0) * 1000n,
             confirmationHeight: t.confirmation_height ? Number(t.confirmation_height) : null,
             confirmationTime: t.confirmation_time ? Number(t.confirmation_time) : null,
+            // `?? null` rather than `?? ''`: an absent quote_id is the signal
+            // that an output funds no quote, and an empty string would compare
+            // equal to a real id in the wrong hands.
+            outputs: (t.outputs ?? []).map((o) => ({
+                vout: Number(o.vout ?? 0),
+                address: String(o.address ?? ''),
+                amountMsat: satToMsat(o.amount_sat ?? '0'),
+                quoteId: o.quote_id ? String(o.quote_id) : null,
+            })),
+            inputs: (t.inputs ?? []).map((i) => ({
+                txid: String(i.txid ?? ''),
+                vout: Number(i.vout ?? 0),
+                amountMsat: i.amount_sat === undefined ? null : satToMsat(i.amount_sat),
+                address: i.address ? String(i.address) : null,
+            })),
         })),
         total: Number(res.total ?? 0),
     }

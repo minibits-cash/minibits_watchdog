@@ -18,6 +18,7 @@
     "test:watch": "vitest",
     "prisma:updateTypes": "prisma generate",
     "prisma:updateDb": "prisma db push",
+    "probe:wallet-attribution": "esbuild scripts/probe-wallet-attribution.ts --bundle --platform=node --target=es2022 --format=esm --packages=external --outfile=dist/probe-wallet-attribution.js --log-level=warning && node dist/probe-wallet-attribution.js",
     "check-funding-address": "esbuild scripts/check-funding-address.ts --bundle --platform=node --target=es2022 --format=esm --packages=external --outfile=dist/check-funding-address.js --log-level=warning && node dist/check-funding-address.js"
   },
   "dependencies": {

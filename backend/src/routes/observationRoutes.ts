@@ -73,6 +73,7 @@ export async function observationRoutes(app: FastifyInstance) {
                     t: r.observation.observedAt,
                     unit: r.unit,
                     totalNodeBalance: r.totalNodeBalance,
+                    inflightForwarding: r.inflightForwarding,
                     coldStorage: r.coldStorage,
                     mintOnchain: r.mintOnchain,
                     mintBalance: r.mintBalance,

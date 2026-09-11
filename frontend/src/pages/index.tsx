@@ -206,6 +206,7 @@ export default function Dashboard() {
               ? formatSat(
                   (
                     BigInt(r.totalNodeBalance) +
+                    BigInt(r.inflightForwarding) +
                     BigInt(r.coldStorage) +
                     BigInt(r.mintOnchain)
                   ).toString(),

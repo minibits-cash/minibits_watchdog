@@ -144,6 +144,7 @@ export interface MintSnapshot {
 export interface Reconciliation {
   unit: string
   totalNodeBalance: Msat
+  inflightForwarding: Msat
   coldStorage: Msat
   mintOnchain: Msat
   /** Where mintOnchain came from. Null on rows written before the column existed. */
@@ -207,6 +208,7 @@ export interface TimeseriesPoint {
   t: string
   unit: string
   totalNodeBalance: Msat
+  inflightForwarding: Msat
   coldStorage: Msat
   mintOnchain: Msat
   mintBalance: Msat

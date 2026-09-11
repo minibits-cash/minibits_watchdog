@@ -34,7 +34,11 @@ export function ReconciliationPanel({
     )
   }
 
-  const reserves = BigInt(r.totalNodeBalance) + BigInt(r.coldStorage) + BigInt(r.mintOnchain)
+  const reserves =
+    BigInt(r.totalNodeBalance) +
+    BigInt(r.inflightForwarding) +
+    BigInt(r.coldStorage) +
+    BigInt(r.mintOnchain)
   const crossCheck = ledgerCrossCheck(r)
 
   return (
@@ -52,11 +56,35 @@ export function ReconciliationPanel({
             lnd ? (
               <>
                 <SubRow label="LND channel local" value={lnd.channelLocal} />
+                {/*
+                  HTLCs in flight, partitioned three ways so that no sat appears
+                  twice and none of the three is a part of another. They are
+                  SIBLINGS: an unpaired outgoing leg has nothing to do with
+                  forwarding, and indenting it under the forwarding row said
+                  otherwise.
+                  Only the paired one is a term of the total; the other two are
+                  excluded, for reasons that are not the same reason.
+                */}
                 <SubRow
-                  label="LND channel unsettled (in-flight HTLCs)"
-                  value={lnd.channelUnsettledLocal}
+                  label="In-flight forwarding"
+                  value={r.inflightForwarding}
+                  note="both legs open — value in transit"
+                />
+                <SubRow
+                  label="In-flight inbound"
+                  value={(
+                    BigInt(lnd.channelUnsettledLocal) - BigInt(r.inflightForwarding)
+                  ).toString()}
                   muted
-                  note="incoming only; excluded from the total"
+                  note="incoming leg only; excluded until unclaimed books the liability"
+                />
+                <SubRow
+                  label="In-flight outbound"
+                  value={(
+                    BigInt(lnd.channelUnsettledRemote) - BigInt(r.inflightForwarding)
+                  ).toString()}
+                  muted
+                  note="outgoing leg only; excluded — a melt's is offset by Proofs pending"
                 />
                 <SubRow label="LND on-chain confirmed" value={lnd.onchainConfirmed} />
                 <SubRow label="LND on-chain unconfirmed" value={lnd.onchainUnconfirmed} />

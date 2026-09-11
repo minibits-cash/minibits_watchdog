@@ -75,7 +75,8 @@ export function toRows(points: TimeseriesPoint[]): Row[] {
       hour: '2-digit',
       minute: '2-digit',
     }),
-    reserves: SAT(p.totalNodeBalance) + SAT(p.coldStorage) + SAT(p.mintOnchain),
+    reserves:
+      SAT(p.totalNodeBalance) + SAT(p.inflightForwarding) + SAT(p.coldStorage) + SAT(p.mintOnchain),
     ecashIssued: SAT(p.mintBalance),
     ownCapital: SAT(p.ownCapital),
     // The conservative reading: unclaimed treated as a deferred obligation

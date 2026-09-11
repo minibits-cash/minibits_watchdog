@@ -419,6 +419,25 @@ export class LndSource implements Source<LndReading> {
  * local unsettled does not even contain the case it would most plausibly be
  * reached for.
  *
+ * ── The one case the above misses, and where it IS added ─────────────────────
+ *
+ * A FORWARD is neither of those two. Both legs are open at the same time —
+ * incoming on one channel, outgoing on another — so it is not a melt whose
+ * liability `+ Proofs pending` covers, and not an inbound payment being
+ * recognised early. It is the node carrying someone else's value for a moment,
+ * and it dominates this series: an outgoing HTLC is open on 37.7% of ticks.
+ *
+ * `min(unsettledLocal, unsettledRemote)` isolates exactly that matched portion,
+ * and reconciliation.ts adds it to reserves as `inflightForwarding`. It is added
+ * THERE rather than here so that this function stays what the sheet calls
+ * "Total node balance" and the transit term is visible as its own column and its
+ * own line on the dashboard.
+ *
+ * Adding the full figure in either direction is still wrong, and measured so:
+ * full `unsettledRemote` double counts every melt and made false firings worse,
+ * and `unsettledLocal` reaches 8,411,763 sat on this node, recognising inbound
+ * value before `unclaimed` books the debt.
+ *
  * Both fields are still captured on every snapshot (SPEC §3.5, store raw) and
  * shown in the dashboard's reserves drill-down — visible for diagnosis, excluded
  * from the arithmetic.

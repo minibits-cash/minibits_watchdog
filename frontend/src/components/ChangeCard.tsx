@@ -185,7 +185,17 @@ export function ReservesChangeCard({ data, error, stale }: DeltaCardProps) {
       {d && (
         <>
           <dl className="text-sm">
-            <Row label="Δ Reserves" value={d.reserves} note="LND + cold storage + mint on-chain" />
+            <Row
+              label="Δ Reserves"
+              value={d.reserves}
+              note="LND + cold storage + mint on-chain + in flight"
+            />
+            <Row
+              label="of which forwarding"
+              value={d.inflightForwarding}
+              note="an HTLC pair in transit, not a loss"
+              muted
+            />
             <Row label="Δ Ecash issued" value={d.ecashIssued} sign="−" note="outstanding liability" />
             <Row label="Δ Proofs pending" value={d.proofsPending} sign="+" note="locked in a melt" />
             <div
@@ -217,19 +227,26 @@ function Row({
   value,
   sign = '',
   note,
+  muted,
 }: {
   label: string
   value: string
   sign?: string
   note?: string
+  /** A breakdown of the line above, not a term of its own — indented and dimmed. */
+  muted?: boolean
 }) {
+  const ink = muted ? 'var(--viz-muted)' : 'var(--viz-ink)'
   return (
-    <div className="flex items-baseline justify-between gap-3 py-1.5">
+    <div className={muted ? 'flex items-baseline justify-between gap-3 py-0.5' : 'flex items-baseline justify-between gap-3 py-1.5'}>
       <dt className="flex items-baseline gap-2">
         <span className="w-3 shrink-0 text-right font-mono" style={{ color: 'var(--viz-muted)' }}>
           {sign}
         </span>
-        <span className="pl-3.5" style={{ color: 'var(--viz-ink-2)' }}>
+        <span
+          className={muted ? 'pl-7 text-xs' : 'pl-3.5'}
+          style={{ color: muted ? 'var(--viz-muted)' : 'var(--viz-ink-2)' }}
+        >
           {label}
         </span>
         {note && (
@@ -238,7 +255,10 @@ function Row({
           </span>
         )}
       </dt>
-      <dd className="font-mono tabular-nums" style={{ color: 'var(--viz-ink)' }}>
+      <dd
+        className={muted ? 'font-mono text-xs tabular-nums' : 'font-mono tabular-nums'}
+        style={{ color: ink }}
+      >
         {formatSatSigned(value)}
       </dd>
     </div>

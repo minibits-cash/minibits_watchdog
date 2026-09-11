@@ -278,9 +278,27 @@ function makeReserveDriftRule(id: string, description: string, defaults: RuleDef
             // a burst of activity degrades to the previous behaviour rather
             // than to no answer.
             const drift = rows.map((r) => ({ ...r, lnd: r.observation.lnd }))
-            const floor = drift.reduce(
+
+            // The residue floor is measured over a TRAILING window, not the whole
+            // rule window, because it is only ever used for the trailing endpoint
+            // and it is an estimate of what the residue is NOW.
+            //
+            // Over 48h the residue reliably changes — a melt stalls, its proofs
+            // stay PENDING forever, and the floor steps up. Measured against the
+            // whole window, no recent tick can equal the old minimum, nothing
+            // reads as quiet, and the rule silently falls back to the median for
+            // the next two days. Observed on 2026-09-11: floor 162,547 against a
+            // current 162,598, which cost the 48h rule its quiet endpoint
+            // entirely. A 6h trailing window fixes it — detection of a sudden
+            // loss goes from 25 to 10 minutes — and is still far longer than the
+            // 1.5h ceiling on a live melt, so a melt can never set the floor.
+            const floorSince =
+                observation.observedAt.getTime() -
+                numParam(params, 'floorWindowMinutes', 360) * 60_000
+            const recent = drift.filter((r) => r.observation.observedAt.getTime() >= floorSince)
+            const floor = (recent.length > 0 ? recent : drift).reduce(
                 (m, r) => (r.proofsPending < m ? r.proofsPending : m),
-                drift[0].proofsPending,
+                (recent.length > 0 ? recent : drift)[0].proofsPending,
             )
 
             const lastRows = drift.slice(drift.length - lastBlock)
@@ -412,6 +430,7 @@ export const reserveDriftShort = makeReserveDriftRule(
             // Leading block capped at a third of the window in practice.
             firstBlockMinutes: 90,
             lastBlockMinutes: 30,
+            floorWindowMinutes: 360,
             expectedDriftSatPerHour: 0,
             toleranceSatPerHour: 20_000,
             clearToleranceSatPerHour: 10_000,
@@ -435,6 +454,7 @@ export const reserveDriftLong = makeReserveDriftRule(
             // be the majority of the leading block. Removes every replayed firing.
             firstBlockMinutes: 240,
             lastBlockMinutes: 30,
+            floorWindowMinutes: 360,
             expectedDriftSatPerHour: 0,
             toleranceSatPerHour: 2_000,
             clearToleranceSatPerHour: 1_000,

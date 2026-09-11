@@ -148,7 +148,8 @@ export async function observationRoutes(app: FastifyInstance) {
         // on the page — tiles, cards, rules — resolves to one computation over
         // one pair of endpoints. Two views disagreeing by a rounding step would
         // undermine the whole point of the dashboard.
-        const reservesOf = (r: typeof first) => r.totalNodeBalance + r.coldStorage + r.mintOnchain
+        const reservesOf = (r: typeof first) =>
+            r.totalNodeBalance + r.inflightForwarding + r.coldStorage + r.mintOnchain
         const deltaReserves = reservesOf(last) - reservesOf(first)
         const deltaEcashIssued = last.mintBalance - first.mintBalance
         const deltaProofsPending = last.proofsPending - first.proofsPending
@@ -167,6 +168,11 @@ export async function observationRoutes(app: FastifyInstance) {
                 depositsAwaitingCredit: deltaAwaitingCredit,
                 dustReceived: deltaDust,
                 coldStorage: deltaColdStorage,
+                // Surfaced as its own line so a reserves move that is really an
+                // HTLC pair in flight can be read as such rather than as a loss.
+                // It is inside reserves and inside ownCapital, so it does NOT
+                // subtract again from `remaining` — it is already offset there.
+                inflightForwarding: last.inflightForwarding - first.inflightForwarding,
                 provablyUnspendable: deltaProvablyUnspendable,
                 mintFees: deltaMintFees,
                 // Must match reconciliation.ts and reconciliationRules.ts term

@@ -428,17 +428,34 @@ false-firing count and worst case unchanged. The 48h rule is unaffected, its del
 `forEvaluations` rather than the endpoint.
 
 A row with no LND snapshot is never quiet: absent is not zero, and the question was never
-answered for that tick.
+answered for that tick. The residue floor is measured over a **trailing**
+`floorWindowMinutes` (360) rather than the whole window: over 48h the residue reliably
+steps up when a melt stalls, and measured against the whole window no recent tick could
+equal the old minimum, so nothing read as quiet and the 48h rule silently fell back to
+the median for two days. Six hours is far longer than the 1.5h ceiling on a live melt, so
+a melt can never set the floor itself.
 
 Only an instantaneous loss was ever delayed; a steady drain is not, because the median row
 sits at its block's midpoint and the span shortens with it.
 
-Two corrections applied to the *level* instead of the endpoint were tried and measured
-worse, so neither is in the code: adding `min(unsettledIn, unsettledOut)` (the genuinely
-forwarded amount) adds nothing once endpoints are chosen properly, and swapping
-`+ proofsPending` for `+ unsettledRemote` — which is exactly neutral across a melt's whole
-lifecycle on paper — made false firings six times worse, because it trades an
-almost-constant term for one that moves on a third of all ticks.
+### In-flight forwarding
+
+`min(unsettledLocal, unsettledRemote)` is the amount the node is **forwarding** — both
+legs of an HTLC pair open at once. It has left `channelLocal` and will arrive on the other
+leg, so it is an asset in transit and sits inside `Reserves` as `inflightForwarding`,
+shown as its own line on the reserves card. Without it a forward reads as a reserves loss
+that reverses a tick later; the dashboard's 24h figure exceeded ±50,000 sat on 7.6% of
+ticks, and 4.3% with the term in.
+
+Only the **matched** part. An unmatched outgoing HTLC is a melt that `+ Proofs pending`
+already covers — adding it again double counts and made false firings worse, measured. An
+unmatched incoming HTLC is a mint quote arriving, and recognising it before `unclaimed`
+books the liability manufactures drift; incoming reaches 8,411,763 sat on this node.
+
+One other correction was tried and rejected: swapping `+ proofsPending` for
+`+ unsettledRemote`, which is exactly neutral across a melt's whole lifecycle on paper,
+made false firings six times worse — it trades an almost-constant term for one that moves
+on a third of all ticks.
 
 **Do not add `unsettledLocal` to `totalNodeBalance()`** to chase the first transient. It
 recognises inbound value before `unclaimed` books the matching liability, which makes

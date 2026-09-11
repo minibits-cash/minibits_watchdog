@@ -8,7 +8,7 @@ import { MintReading } from '../sources/mint/mintSource'
  * Reconciliation for the backing unit. See SPEC.md §3.
  *
  *   Reserves        = Channel local + On-chain (LND) + Limbo + Cold storage
- *                     + Mint on-chain (BDK)
+ *                     + Mint on-chain (BDK) + In-flight forwarding
  *   Own capital     = Reserves − Ecash issued + Unspendable ecash + Proofs pending
  *   Remaining delta = Δ Own capital − Δ Unclaimed − Δ Deposits awaiting credit
  *                     − Δ Dust received − Δ Cold storage − Δ Unspendable ecash
@@ -104,8 +104,29 @@ export async function writeReconciliation(
         return
     }
 
+    // Both legs of a forwarding HTLC pair are open at once, so the smaller of the
+    // two unsettled totals is value the node is carrying for someone else and
+    // will be paid for. It has left channelLocal and arrives nowhere
+    // totalNodeBalance() counts, which is the single largest source of
+    // tick-to-tick noise in reserves — 37.7% of ticks carry an outgoing HTLC.
+    //
+    // Deliberately NOT the full unsettled figure in either direction. See the
+    // schema comment, and the note in lndSource.ts: an unmatched outgoing HTLC
+    // is a melt that `+ proofsPending` already covers, and an unmatched incoming
+    // one is a mint quote whose liability `unclaimed` has not booked yet.
+    const inflightForwarding =
+        lnd.channelUnsettledLocal < lnd.channelUnsettledRemote
+            ? lnd.channelUnsettledLocal
+            : lnd.channelUnsettledRemote
+
     const ownCapital =
-        totalNode + coldStorage + mintOnchain - mintBalance + provablyUnspendable + proofsPending
+        totalNode +
+        inflightForwarding +
+        coldStorage +
+        mintOnchain -
+        mintBalance +
+        provablyUnspendable +
+        proofsPending
 
     // Previous reconciliation for the same unit, for the delta terms.
     const prev = await prisma.reconciliation.findFirst({
@@ -178,6 +199,7 @@ export async function writeReconciliation(
             unit,
             totalNodeBalance: totalNode,
             coldStorage,
+            inflightForwarding,
             mintOnchain,
             mintOnchainBasis: usingWallet ? 'WALLET' : 'LEDGER',
             mintOnchainLedger: mintUnit.onchainBalance,

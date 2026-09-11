@@ -239,6 +239,13 @@ export interface DeltaResponse {
     dustReceived: Msat
     coldStorage: Msat
     mintFees: Msat
+    /**
+     * min(unsettledLocal, unsettledRemote) — an HTLC pair the node is forwarding.
+     * Already inside `reserves` and `ownCapital`, so it does NOT subtract again
+     * from `remaining`; it is shown to explain a reserves move that is transit
+     * rather than loss.
+     */
+    inflightForwarding: Msat
     remaining: Msat
   } | null
 }

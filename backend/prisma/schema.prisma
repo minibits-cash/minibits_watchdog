@@ -259,6 +259,18 @@ model Reconciliation {
   totalNodeBalance BigInt
   /// Operator-declared reserves held outside the node (COLD_STORAGE_RESERVES).
   coldStorage      BigInt @default(0)
+  /// min(unsettledLocal, unsettledRemote) — the amount the node is FORWARDING,
+  /// both legs of an HTLC pair open at once. An asset in transit, so it belongs
+  /// inside reserves: it has left channelLocal and will arrive on the other leg.
+  ///
+  /// Only the MATCHED part. An unmatched outgoing HTLC is a melt, and
+  /// `+ proofsPending` already compensates for it — adding it again double
+  /// counts, measured. An unmatched incoming HTLC is a mint quote arriving, and
+  /// recognising that before `unclaimed` books the liability manufactures drift.
+  ///
+  /// Zero on rows written before the column existed, which is also its value on
+  /// most ticks, so no step appears in history at the changeover.
+  inflightForwarding BigInt @default(0)
   /// On-chain reserves in the mint's own BDK wallet — the figure actually used.
   /// Its basis is recorded alongside, because the two are not interchangeable.
   mintOnchain      BigInt @default(0)

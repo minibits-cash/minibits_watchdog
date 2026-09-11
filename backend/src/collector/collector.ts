@@ -170,6 +170,11 @@ function toLndSnapshot(r: LndReading) {
         numPendingChannels: r.numPendingChannels,
         version: r.version,
 
+        // Null, not [], when lnd did not answer: an empty array is a node with no
+        // channels and the two must stay distinguishable.
+        channels: r.channelsAvailable ? JSON.parse(JSON.stringify(r.channels)) : undefined,
+        feeSums: r.channelsAvailable ? JSON.parse(JSON.stringify(r.feeSums)) : undefined,
+
         raw: JSON.parse(JSON.stringify(r.raw, (_k, v) => (typeof v === 'bigint' ? v.toString() : v))),
     }
 }

@@ -3,6 +3,59 @@ import { Source } from '../types'
 import { amountToMsat, satToMsat } from '../../utils/money'
 import { log } from '../../services/logService'
 
+/**
+ * One channel, trimmed to what is worth keeping every five minutes.
+ *
+ * NOT verbatim ListChannels. That response carries constraints, commitment
+ * details and alias lists that never change and would triple the per-tick cost
+ * of `raw` for nothing. What is kept is what moves (balances, HTLCs, uptime) or
+ * what identifies (chan id, peer, capacity), plus the fee policy merged in from
+ * FeeReport so the screen does not need a second join.
+ *
+ * Amounts are SAT, as lnd states them. The msat convention elsewhere in this
+ * file exists because those values feed the reconciliation identity; these do
+ * not, and converting them would invite the two to be mixed.
+ */
+export type LndChannelStatus = 'ACTIVE' | 'INACTIVE' | 'OPENING' | 'CLOSING' | 'FORCE_CLOSING'
+
+export interface LndChannel {
+    status: LndChannelStatus
+    /** Empty for a channel that has no short id yet — opening or closing. */
+    chanId: string
+    channelPoint: string
+    peer: string
+    peerAlias: string | null
+    capacitySat: number
+    localSat: number
+    remoteSat: number
+    unsettledSat: number
+    /** Pending HTLCs by direction — the decomposition the aggregate cannot give. */
+    htlcsIn: number
+    htlcsOut: number
+    htlcInSat: number
+    htlcOutSat: number
+    private: boolean
+    initiator: boolean
+    /** Seconds. uptime/lifetime is the peer's availability. Null when pending. */
+    uptimeSec: number | null
+    lifetimeSec: number | null
+    totalSentSat: number | null
+    totalReceivedSat: number | null
+    /** Our outbound fee policy, from FeeReport. Null if it had no row. */
+    baseFeeMsat: number | null
+    feePpm: number | null
+    /** Force-closing only: funds still timelocked, and the wait remaining. */
+    limboSat: number | null
+    blocksTilMaturity: number | null
+}
+
+/** Node-wide forwarding income. FeeReport gives these totals, not per channel. */
+export interface LndFeeSums {
+    daySat: number
+    weekSat: number
+    monthSat: number
+}
+
 export interface LndReading {
     // ChannelBalanceResponse
     channelLocal: bigint
@@ -33,6 +86,14 @@ export interface LndReading {
     numInactiveChannels: number
     numPendingChannels: number
     version: string
+
+    /**
+     * Open channels, trimmed. Empty means lnd answered with no channels;
+     * `channelsAvailable` false means it did not answer at all.
+     */
+    channels: LndChannel[]
+    channelsAvailable: boolean
+    feeSums: LndFeeSums
 
     raw: Record<string, unknown>
 }
@@ -123,18 +184,137 @@ function effectiveLimbo(pendingChannels: any): bigint {
     return effective > 0n ? effective : 0n
 }
 
+function num(v: unknown): number {
+    return v === null || v === undefined ? 0 : Number(v)
+}
+
+/**
+ * Merge ListChannels with the fee policy from FeeReport.
+ *
+ * Joined on chan id, falling back to channel point: lnd states chan ids as
+ * decimal strings in both responses, but a node that has only ever had the
+ * channel point indexed (or a version that renders the id differently) would
+ * otherwise silently lose every fee policy. A missing policy is recorded as
+ * null rather than zero — zero is a real, meaningful fee.
+ */
+export function mapChannels(listChannels: any, feeReport: any, pendingChannels: any): LndChannel[] {
+    const fees = new Map<string, any>()
+    for (const f of opt(feeReport, 'channelFees', 'channel_fees') ?? []) {
+        const id = opt(f, 'chanId', 'chan_id')
+        const point = opt(f, 'channelPoint', 'channel_point')
+        if (id !== undefined) fees.set(String(id), f)
+        if (point !== undefined) fees.set(String(point), f)
+    }
+
+    const open = ((opt(listChannels, 'channels') ?? []) as any[]).map((c): LndChannel => {
+        const chanId = String(opt(c, 'chanId', 'chan_id') ?? '')
+        const channelPoint = String(opt(c, 'channelPoint', 'channel_point') ?? '')
+        const fee = fees.get(chanId) ?? fees.get(channelPoint)
+        const htlcs = (opt(c, 'pendingHtlcs', 'pending_htlcs') ?? []) as any[]
+        const incoming = htlcs.filter((h) => Boolean(opt(h, 'incoming')))
+        const outgoing = htlcs.filter((h) => !opt(h, 'incoming'))
+        const sum = (xs: any[]) => xs.reduce((t, h) => t + num(opt(h, 'amount')), 0)
+
+        return {
+            status: opt(c, 'active') ? 'ACTIVE' : 'INACTIVE',
+            chanId,
+            channelPoint,
+            peer: String(opt(c, 'remotePubkey', 'remote_pubkey') ?? ''),
+            peerAlias: (opt(c, 'peerAlias', 'peer_alias') as string) || null,
+            capacitySat: num(opt(c, 'capacity')),
+            localSat: num(opt(c, 'localBalance', 'local_balance')),
+            remoteSat: num(opt(c, 'remoteBalance', 'remote_balance')),
+            unsettledSat: num(opt(c, 'unsettledBalance', 'unsettled_balance')),
+            htlcsIn: incoming.length,
+            htlcsOut: outgoing.length,
+            htlcInSat: sum(incoming),
+            htlcOutSat: sum(outgoing),
+            private: Boolean(opt(c, 'private') ?? false),
+            initiator: Boolean(opt(c, 'initiator') ?? false),
+            uptimeSec: num(opt(c, 'uptime')),
+            lifetimeSec: num(opt(c, 'lifetime')),
+            totalSentSat: num(opt(c, 'totalSatoshisSent', 'total_satoshis_sent')),
+            totalReceivedSat: num(opt(c, 'totalSatoshisReceived', 'total_satoshis_received')),
+            baseFeeMsat: fee ? num(opt(fee, 'baseFeeMsat', 'base_fee_msat')) : null,
+            feePpm: fee ? num(opt(fee, 'feePerMil', 'fee_per_mil')) : null,
+            limboSat: null,
+            blocksTilMaturity: null,
+        }
+    })
+
+    // A channel that is opening or closing is absent from ListChannels but is
+    // still the operator's money, and "closing" is one of the states the screen
+    // has to show. PendingChannels wraps the common fields in `.channel`.
+    const pending = (wrapper: any, status: LndChannelStatus): LndChannel[] =>
+        ((wrapper ?? []) as any[]).map((p): LndChannel => {
+            const ch = opt(p, 'channel') ?? {}
+            return {
+                status,
+                chanId: '',
+                channelPoint: String(opt(ch, 'channelPoint', 'channel_point') ?? ''),
+                peer: String(opt(ch, 'remoteNodePub', 'remote_node_pub') ?? ''),
+                peerAlias: null,
+                capacitySat: num(opt(ch, 'capacity')),
+                localSat: num(opt(ch, 'localBalance', 'local_balance')),
+                remoteSat: num(opt(ch, 'remoteBalance', 'remote_balance')),
+                unsettledSat: 0,
+                htlcsIn: 0,
+                htlcsOut: 0,
+                htlcInSat: 0,
+                htlcOutSat: 0,
+                private: Boolean(opt(ch, 'private') ?? false),
+                initiator: false,
+                uptimeSec: null,
+                lifetimeSec: null,
+                totalSentSat: null,
+                totalReceivedSat: null,
+                baseFeeMsat: null,
+                feePpm: null,
+                limboSat: num(opt(p, 'limboBalance', 'limbo_balance')) || null,
+                blocksTilMaturity: num(opt(p, 'blocksTilMaturity', 'blocks_til_maturity')) || null,
+            }
+        })
+
+    return [
+        ...open,
+        ...pending(opt(pendingChannels, 'pendingOpenChannels', 'pending_open_channels'), 'OPENING'),
+        ...pending(opt(pendingChannels, 'waitingCloseChannels', 'waiting_close_channels'), 'CLOSING'),
+        ...pending(
+            opt(pendingChannels, 'pendingForceClosingChannels', 'pending_force_closing_channels'),
+            'FORCE_CLOSING',
+        ),
+    ]
+}
+
 export class LndSource implements Source<LndReading> {
     readonly name = 'lnd'
 
     async collect(): Promise<LndReading> {
         const lnd = getLndClient().lightning
 
-        const [channelBalance, walletBalance, pendingChannels, info] = await Promise.all([
-            lnd.channelBalance({}),
-            lnd.walletBalance({}),
-            lnd.pendingChannels({}),
-            lnd.getInfo({}),
-        ])
+        // listChannels and feeReport are for the channel screen, not for the
+        // reconciliation identity — nothing in `raw` feeds a balance. So they are
+        // allowed to fail without failing the tick: losing the channel list must
+        // not cost a solvency observation. Every other call still throws.
+        const [channelBalance, walletBalance, pendingChannels, info, listChannels, feeReport] =
+            await Promise.all([
+                lnd.channelBalance({}),
+                lnd.walletBalance({}),
+                lnd.pendingChannels({}),
+                lnd.getInfo({}),
+                lnd.listChannels({}).catch((e: unknown) => {
+                    log.warn('[LndSource] listChannels failed, channel list omitted', {
+                        error: String(e),
+                    })
+                    return null
+                }),
+                lnd.feeReport({}).catch((e: unknown) => {
+                    log.warn('[LndSource] feeReport failed, fee policy omitted', {
+                        error: String(e),
+                    })
+                    return null
+                }),
+            ])
 
         log.trace('[LndSource] raw responses', { channelBalance, walletBalance })
 
@@ -179,6 +359,14 @@ export class LndSource implements Source<LndReading> {
             numInactiveChannels: Number(opt(info, 'numInactiveChannels', 'num_inactive_channels') ?? 0),
             numPendingChannels: Number(opt(info, 'numPendingChannels', 'num_pending_channels') ?? 0),
             version: String(opt(info, 'version') ?? 'unknown'),
+
+            channels: listChannels ? mapChannels(listChannels, feeReport, pendingChannels) : [],
+            channelsAvailable: listChannels !== null,
+            feeSums: {
+                daySat: num(opt(feeReport, 'dayFeeSum', 'day_fee_sum')),
+                weekSat: num(opt(feeReport, 'weekFeeSum', 'week_fee_sum')),
+                monthSat: num(opt(feeReport, 'monthFeeSum', 'month_fee_sum')),
+            },
 
             raw: {
                 channelBalance,

@@ -44,6 +44,21 @@ frontend/         Next 14 + Tailwind. Dashboard, SSH-tunnel only.
 scripts/          Read-only SQL for inspecting the mint database.
 ```
 
+Two screens. `/` is the reconciliation dashboard. `/channels`, reached by clicking the
+LND badge in the header, lists the node's Lightning channels: status badge (active,
+inactive, opening, closing, force closing), capacity, the local/remote split drawn to
+scale, in-flight HTLCs by direction, and the outbound fee policy per channel.
+
+The balance bar is drawn as a fraction of capacity rather than of local + remote, so the
+commitment fee and any in-flight HTLCs appear as the gap they are — those sats belong to
+neither side yet. In-flight HTLCs are worth reading here: they leave `channelLocal` the
+moment they lock and arrive nowhere reserves counts, which is the largest source of
+tick-to-tick noise in the reserve figures.
+
+Forwarding income is shown node-wide (today / week / month) because `FeeReport` reports
+it that way. Attributing it per channel needs `ForwardingHistory`, which is not
+collected.
+
 ## Setup
 
 Requires Node 24, **yarn 1.x (classic)**, and a Postgres instance for the watchdog's own
@@ -365,47 +380,66 @@ hysteresis: the bar to clear is higher than the bar to fire.
 `expectedDriftSatPerHour` accounts for a non-zero baseline.
 
 Each endpoint is the **median row of a block at each end of the window**, not the
-outermost row. Own capital is noisy on a tick timescale for reasons that are not
-errors, measured over 6,210 production ticks:
+outermost row — `firstBlockMinutes` and `lastBlockMinutes`, capped at a third of the
+window so the blocks never overlap. The median row is a real observation, so the
+breakdown the alert quotes still adds up and can be looked up in the dashboard.
+
+This is needed because own capital moves on a tick timescale for reasons that are not
+errors, and two raw endpoints reject none of it:
 
 - **An outgoing HTLC with no proofs behind it** — a forward, a rebalance, an operator
-  payment. Dominant: open on **37.7% of ticks** (median 4,914 sat, max 1,824,758). It
-  leaves `channelLocal` on lock and arrives nowhere `totalNodeBalance()` counts.
+  payment. It leaves `channelLocal` the moment it locks and arrives nowhere
+  `totalNodeBalance()` counts, so reserves dip until it settles or fails.
 - **A melt in flight.** The wallet hands over proofs covering `amount + fee_reserve`,
   and denominations mean it usually hands over more; the overshoot returns to it as
   fresh change proofs only once the HTLC settles. `+ Proofs pending` meanwhile adds the
-  inputs back at face value, so own capital over-reads by everything the mint owes back
-  — observed at ~227,000 sat sustained across a whole endpoint block. Proofs that go
-  PENDING without an HTLC ever locking (a stalled melt, or a failed one not yet
-  returned as UNSPENT) over-read by their full value, since there is no `channelLocal`
-  drop for the add-back to cancel.
+  inputs back at face value, so own capital over-reads by everything the mint owes back.
+  Proofs that go PENDING without an HTLC ever locking (a stalled melt, or a failed one
+  not yet returned as UNSPENT) over-read by their full value, since there is no
+  `channelLocal` drop for the add-back to cancel.
 
-A median rejects a transient only while it is a minority of its block, and a material
-transient (>100k sat) lasts at most 1.5h. **The two blocks are different widths because
-they cost different things:** the leading block costs only span, which the rate divides
-out; the trailing block is the only one that delays detection.
+A median rejects a transient only while it is a minority of its block, so each block
+must be wider than twice the longest transient that can move the rate. The two are
+different widths because they cost different things: the leading block costs only span,
+which the rate divides out, while the trailing block is the only one that delays
+detection — a loss is not visible until it covers more than half of it. So the leading
+block is bought generously and the trailing one sparingly.
 
-| | `firstBlockMinutes` | `lastBlockMinutes` | false firings / 21.5d | detect a sudden 250k loss |
-|---|---|---|---|---|
-| `reserve_drift_short` 6h | — | — (raw) | 12 | 5 min |
-| `reserve_drift_short` 6h | 90 | 30 | **1** | 20 min |
-| `reserve_drift_long` 48h | — | — (raw) | 3 | 10 min |
-| `reserve_drift_long` 48h | 240 | 30 | **0** | 25 min |
+| Rule | `firstBlockMinutes` | `lastBlockMinutes` |
+|---|---|---|
+| `reserve_drift_short` | 90 | 30 |
+| `reserve_drift_long` | 240 | 30 |
 
-So it costs **15 minutes on an instantaneous loss**, against 12 false CRITICALs and 3
-false WARNINGs removed. 30 is the measured knee — at 15 the 6h rule regresses to 5 false
-firings. A **steady drain is not delayed at all** and is sometimes found sooner: the
-median row sits at its block's midpoint, so the span shortens with it and the rate is
-computed over the span actually measured. Injected drains of 30,000–100,000 sat/h were
-detected within 15 minutes either way.
+The 48h rule's leading block clears the observed transient ceiling with margin. The 6h
+rule's cannot, because the no-overlap cap binds first, so it keeps a small residual rate
+of false firings.
 
-The 48h rule's 240-minute leading block clears the 1.5h transient ceiling with margin.
-The 6h rule cannot — blocks are capped at a third of the window so they never overlap —
-and keeps roughly one false CRITICAL per three weeks.
+**The trailing endpoint is not a median.** Both transients announce themselves —
+`channelUnsettledRemote > 0` for an in-flight HTLC, `proofsPending` above its residue
+floor for a melt — so rather than filtering a busy tick out statistically, the rule
+declines it as an endpoint and takes the newest *quiet* row in the block, falling back to
+the block median when the whole block was busy. A median cannot see a loss until it
+covers half the block; a quiet row sees it on the next tick. That removes the entire
+latency cost of the 6h rule — detection of a sudden loss goes back to one tick — with the
+false-firing count and worst case unchanged. The 48h rule is unaffected, its delay being
+`forEvaluations` rather than the endpoint.
 
-Do not add `unsettledLocal` to `totalNodeBalance()` to chase the first one. Measured:
-incoming HTLCs reach 8,411,763 sat, and recognising them before `unclaimed` books the
-liability takes the worst case to −1,421,626 sat/h.
+A row with no LND snapshot is never quiet: absent is not zero, and the question was never
+answered for that tick.
+
+Only an instantaneous loss was ever delayed; a steady drain is not, because the median row
+sits at its block's midpoint and the span shortens with it.
+
+Two corrections applied to the *level* instead of the endpoint were tried and measured
+worse, so neither is in the code: adding `min(unsettledIn, unsettledOut)` (the genuinely
+forwarded amount) adds nothing once endpoints are chosen properly, and swapping
+`+ proofsPending` for `+ unsettledRemote` — which is exactly neutral across a melt's whole
+lifecycle on paper — made false firings six times worse, because it trades an
+almost-constant term for one that moves on a third of all ticks.
+
+**Do not add `unsettledLocal` to `totalNodeBalance()`** to chase the first transient. It
+recognises inbound value before `unclaimed` books the matching liability, which makes
+the worst case substantially worse — see the note in `lndSource.ts`.
 
 Its signature, if it recurs: a firing that clears well inside the window length. Real
 drift cannot do that. The alert context carries `firstAt` / `lastAt` — the two

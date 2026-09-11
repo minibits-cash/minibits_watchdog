@@ -33,6 +33,49 @@ export interface LndSnapshot {
   numInactiveChannels: number
   numPendingChannels: number
   version: string
+
+  /**
+   * Sat, not msat — these come straight from lnd's ListChannels and never enter
+   * the reconciliation identity, so they are not converted. Null means lnd did
+   * not answer ListChannels; an empty array means a node with no channels.
+   */
+  channels: LndChannel[] | null
+  feeSums: LndFeeSums | null
+}
+
+export type LndChannelStatus = 'ACTIVE' | 'INACTIVE' | 'OPENING' | 'CLOSING' | 'FORCE_CLOSING'
+
+export interface LndChannel {
+  status: LndChannelStatus
+  chanId: string
+  channelPoint: string
+  peer: string
+  peerAlias: string | null
+  capacitySat: number
+  localSat: number
+  remoteSat: number
+  unsettledSat: number
+  htlcsIn: number
+  htlcsOut: number
+  htlcInSat: number
+  htlcOutSat: number
+  private: boolean
+  initiator: boolean
+  uptimeSec: number | null
+  lifetimeSec: number | null
+  totalSentSat: number | null
+  totalReceivedSat: number | null
+  baseFeeMsat: number | null
+  feePpm: number | null
+  limboSat: number | null
+  blocksTilMaturity: number | null
+}
+
+/** Node-wide, not per channel: FeeReport reports forwarding income that way. */
+export interface LndFeeSums {
+  daySat: number
+  weekSat: number
+  monthSat: number
 }
 
 export interface MintSnapshot {

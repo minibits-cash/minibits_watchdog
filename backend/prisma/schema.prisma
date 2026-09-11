@@ -87,6 +87,21 @@ model LndSnapshot {
   numPendingChannels  Int
   version             String
 
+  /// Open channels, trimmed to what moves or identifies. See LndChannel.
+  ///
+  /// Its own column rather than a key inside `raw`, mirroring keysetBreakdown on
+  /// the mint side: `raw` is read verbatim by code that does not want a payload
+  /// three times the size, and this is a projection rather than a raw response.
+  ///
+  /// Null means lnd did not answer ListChannels this tick, which is not the same
+  /// as a node with no channels — that is an empty array.
+  channels Json?
+
+  /// Node-wide forwarding income from FeeReport: { daySat, weekSat, monthSat }.
+  /// Node-wide because FeeReport reports it that way; per-channel earnings need
+  /// ForwardingHistory, which is not collected.
+  feeSums Json?
+
   /// Full unmodified responses, for retroactive re-derivation.
   raw Json
 

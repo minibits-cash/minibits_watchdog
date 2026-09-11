@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import Link from 'next/link'
 import {
   getAlerts,
   getCollectorStatus,
@@ -161,8 +162,14 @@ export default function Dashboard() {
         </h1>
         <div className="flex items-center gap-4 text-xs" style={{ color: 'var(--viz-muted)' }}>
           <span>
-            LND <StatusPill status={status?.latestLndStatus ?? null} /> mint{' '}
-            <StatusPill status={status?.latestMintStatus ?? null} />
+            <Link
+              href="/channels"
+              className="rounded hover:underline"
+              title="Lightning channels — balances, status and fee policy"
+            >
+              LND <StatusPill status={status?.latestLndStatus ?? null} />
+            </Link>{' '}
+            mint <StatusPill status={status?.latestMintStatus ?? null} />
           </span>
           <BlockHeight
             tip={observation?.lnd?.blockHeight ?? null}

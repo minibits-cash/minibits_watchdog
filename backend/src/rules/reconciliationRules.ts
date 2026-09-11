@@ -16,6 +16,8 @@ export interface DriftRow {
     coldStorage: bigint
     provablyUnspendable: bigint
     mintFeesCollected: bigint
+    proofsPending: bigint
+    lnd: { channelUnsettledRemote: bigint } | null
     observation: { observedAt: Date }
 }
 
@@ -41,6 +43,31 @@ export function driftLevel(r: DriftRow): bigint {
  */
 export function medianRow<T extends DriftRow>(block: T[]): T {
     return [...block].sort((a, b) => (driftLevel(a) < driftLevel(b) ? -1 : 1))[block.length >> 1]
+}
+
+/**
+ * A row read while the books were NOT mid-transaction.
+ *
+ * The two noise sources both announce themselves, so a transient does not have
+ * to be filtered out statistically — a tick carrying one can simply be declined
+ * as an endpoint:
+ *
+ *   channelUnsettledRemote > 0   an outgoing HTLC has left channelLocal and
+ *                                arrived nowhere reserves counts.
+ *   proofsPending above floor    a melt's inputs are added back at face value
+ *                                while the change is unissued.
+ *
+ * `floor` is the window's minimum proofsPending, not zero. The mint carries a
+ * permanent residue of PENDING proofs from melts that stalled months ago; that
+ * is a constant and harms nothing, and testing against zero would declare every
+ * tick busy forever.
+ *
+ * A row with no LND snapshot is never quiet. Absent is not the same as zero:
+ * the question cannot be answered for that tick, and answering it "no HTLCs"
+ * would silently trust a reading that was never taken.
+ */
+export function isQuiet(r: DriftRow, floor: bigint): boolean {
+    return r.lnd !== null && r.lnd.channelUnsettledRemote === 0n && r.proofsPending === floor
 }
 
 /**
@@ -116,17 +143,33 @@ export function medianRow<T extends DriftRow>(block: T[]): T {
  * Replayed over the same 21.5 days, injecting a sudden 250,000 sat loss at 70
  * points to time detection:
  *
- *                  false firings   detect   worst rate
- *     6h   raw           12           5m     -308,585   <- what was shipped
- *     6h   90m/90m        1          50m      -93,721
- *     6h   90m/30m        1          20m      -77,566   <- chosen
- *     48h  raw             3          10m      -38,036
- *     48h  240m/240m       0         130m         -417
- *     48h  240m/30m        0          25m       -1,377   <- chosen
+ *                     false firings   detect   worst rate
+ *     6h   raw              12           5m     -308,585   <- what was shipped
+ *     6h   90m/90m           1          50m      -93,721
+ *     6h   90m/30m median    1          20m      -77,566
+ *     6h   90m/30m quiet     1           5m      -77,566   <- chosen
+ *     48h  raw                3          10m      -38,036
+ *     48h 240m/240m           0         130m         -417
+ *     48h 240m/30m            0          25m       -1,377   <- chosen
  *
- * So the fix costs 15 minutes on an instantaneous loss, against 12 false
- * CRITICALs and 3 false WARNINGs removed. 30m is the measured knee, not a round
- * number: at 15m the 6h rule regresses to 5 false firings.
+ * The trailing endpoint being a quiet row rather than a median removes the whole
+ * latency cost of the 6h rule at no cost in false firings. The 48h rule is
+ * unaffected either way — its 25 minutes is forEvaluations, not the endpoint.
+ *
+ * Two corrections were tried at the level instead of the endpoint and both were
+ * WORSE, measured, so neither is here:
+ *
+ *   + min(unsettledIn, unsettledOut), the genuinely forwarded amount. Sound in
+ *     principle and it does cut the raw worst case from -308,585 to -75,945, but
+ *     it adds nothing once the endpoints are chosen properly.
+ *
+ *   Swapping `+ proofsPending` for `+ unsettledRemote`. This is EXACTLY neutral
+ *     across a melt's whole lifecycle on paper — pre-lock, locked, and settled
+ *     all reduce to the same base. It still made things worse, 1 false firing to
+ *     6, because it trades a term that is almost always a constant residue for
+ *     one that moves on 37.7% of ticks. The theoretical neutrality is swamped by
+ *     the variance it introduces. A reminder that an identity being right on
+ *     paper says nothing about the noise it carries.
  *
  * A STEADY drain — what a leak actually looks like — is not delayed at all, and
  * is sometimes found sooner. The median row sits at its block's midpoint, so the
@@ -186,7 +229,16 @@ function makeReserveDriftRule(id: string, description: string, defaults: RuleDef
             const rows = await prisma.reconciliation.findMany({
                 where: { unit, observation: { observedAt: { gte: since } } },
                 orderBy: { id: 'asc' },
-                include: { observation: { select: { observedAt: true } } },
+                include: {
+                    observation: {
+                        select: {
+                            observedAt: true,
+                            // Only the one field the quiet test needs; the LND
+                            // snapshot's raw payload is large and unread here.
+                            lnd: { select: { channelUnsettledRemote: true } },
+                        },
+                    },
+                },
             })
 
             // Too little history to say anything. Silence here is correct:
@@ -209,8 +261,32 @@ function makeReserveDriftRule(id: string, description: string, defaults: RuleDef
             const firstBlock = blockOf(firstBlockMinutes)
             const lastBlock = blockOf(lastBlockMinutes)
 
-            const first = medianRow(rows.slice(0, firstBlock))
-            const last = medianRow(rows.slice(rows.length - lastBlock))
+            // The leading endpoint is a block median: its job is to be
+            // REPRESENTATIVE of the past, and a median is robust to transients
+            // this code does not model as well as the two it does.
+            //
+            // The trailing endpoint is the newest QUIET row instead: its job is
+            // to be CURRENT, and declining a busy tick costs nothing when a
+            // quiet one is usually available. That is what buys the latency
+            // back — a median of the trailing block cannot see a loss until it
+            // covers half the block, while a quiet row sees it on the next tick.
+            // Replayed, this is the whole 15-minute cost of the 6h rule: 20
+            // minutes to detect a sudden loss becomes 5, with the false-firing
+            // count and worst case unchanged.
+            //
+            // Falls back to the block median when the whole block was busy, so
+            // a burst of activity degrades to the previous behaviour rather
+            // than to no answer.
+            const drift = rows.map((r) => ({ ...r, lnd: r.observation.lnd }))
+            const floor = drift.reduce(
+                (m, r) => (r.proofsPending < m ? r.proofsPending : m),
+                drift[0].proofsPending,
+            )
+
+            const lastRows = drift.slice(drift.length - lastBlock)
+            const first = medianRow(drift.slice(0, firstBlock))
+            const last =
+                [...lastRows].reverse().find((r) => isQuiet(r, floor)) ?? medianRow(lastRows)
             const elapsedMs = last.observation.observedAt.getTime() - first.observation.observedAt.getTime()
 
             // Guard against a window whose samples are all bunched at one end —
@@ -308,6 +384,7 @@ function makeReserveDriftRule(id: string, description: string, defaults: RuleDef
                         samples: rows.length,
                         firstBlockSamples: firstBlock,
                         lastBlockSamples: lastBlock,
+                        lastEndpointQuiet: isQuiet(last, floor),
                         firstAt: first.observation.observedAt.toISOString(),
                         lastAt: last.observation.observedAt.toISOString(),
                         ratePerHourSat: (ratePerHour / 1000n).toString(),

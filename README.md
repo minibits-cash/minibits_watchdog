@@ -257,6 +257,7 @@ legitimately stops owing them is a keyset phase-out, declared through
 | `scripts/explain-mint-queries.sql` | `EXPLAIN` without `ANALYZE`. Nothing executed. |
 | `scripts/verify-mint-accounting.sql` | Full ledger cross-check. **Scans the two largest tables.** |
 | `scripts/verify-wallet-ledger-gap.sql` | Decomposes `mint_wallet_ledger_divergence` per tick. Runs against `DATABASE_URL`, not the mint. |
+| `scripts/verify-drift-window.sql` | Why a `reserve_drift_*` alert fired. Drift level per tick, with each tick's excursion from its neighbours. Runs against `DATABASE_URL`, not the mint. |
 | `backend/scripts/run-sql.mjs` | Runs a single-statement `.sql` file through the app's read-only path. |
 | `backend/scripts/probe-lnd.ts` | `yarn probe:lnd` — reads LND through the real collector code path. |
 | `backend/scripts/probe-mint-rpc.ts` | `yarn probe:mint-rpc` — BDK wallet balance beside the ledger estimate. |
@@ -362,6 +363,57 @@ Only evaluated when `MINT_RPC_HOST` is set; they return "not evaluable" otherwis
 Both are rates computed from the window endpoints, not sums of per-tick deltas. Value
 hysteresis: the bar to clear is higher than the bar to fire.
 `expectedDriftSatPerHour` accounts for a non-zero baseline.
+
+Each endpoint is the **median row of a block at each end of the window**, not the
+outermost row. Own capital is noisy on a tick timescale for reasons that are not
+errors, measured over 6,210 production ticks:
+
+- **An outgoing HTLC with no proofs behind it** — a forward, a rebalance, an operator
+  payment. Dominant: open on **37.7% of ticks** (median 4,914 sat, max 1,824,758). It
+  leaves `channelLocal` on lock and arrives nowhere `totalNodeBalance()` counts.
+- **A melt in flight.** The wallet hands over proofs covering `amount + fee_reserve`,
+  and denominations mean it usually hands over more; the overshoot returns to it as
+  fresh change proofs only once the HTLC settles. `+ Proofs pending` meanwhile adds the
+  inputs back at face value, so own capital over-reads by everything the mint owes back
+  — observed at ~227,000 sat sustained across a whole endpoint block. Proofs that go
+  PENDING without an HTLC ever locking (a stalled melt, or a failed one not yet
+  returned as UNSPENT) over-read by their full value, since there is no `channelLocal`
+  drop for the add-back to cancel.
+
+A median rejects a transient only while it is a minority of its block, and a material
+transient (>100k sat) lasts at most 1.5h. **The two blocks are different widths because
+they cost different things:** the leading block costs only span, which the rate divides
+out; the trailing block is the only one that delays detection.
+
+| | `firstBlockMinutes` | `lastBlockMinutes` | false firings / 21.5d | detect a sudden 250k loss |
+|---|---|---|---|---|
+| `reserve_drift_short` 6h | — | — (raw) | 12 | 5 min |
+| `reserve_drift_short` 6h | 90 | 30 | **1** | 20 min |
+| `reserve_drift_long` 48h | — | — (raw) | 3 | 10 min |
+| `reserve_drift_long` 48h | 240 | 30 | **0** | 25 min |
+
+So it costs **15 minutes on an instantaneous loss**, against 12 false CRITICALs and 3
+false WARNINGs removed. 30 is the measured knee — at 15 the 6h rule regresses to 5 false
+firings. A **steady drain is not delayed at all** and is sometimes found sooner: the
+median row sits at its block's midpoint, so the span shortens with it and the rate is
+computed over the span actually measured. Injected drains of 30,000–100,000 sat/h were
+detected within 15 minutes either way.
+
+The 48h rule's 240-minute leading block clears the 1.5h transient ceiling with margin.
+The 6h rule cannot — blocks are capped at a third of the window so they never overlap —
+and keeps roughly one false CRITICAL per three weeks.
+
+Do not add `unsettledLocal` to `totalNodeBalance()` to chase the first one. Measured:
+incoming HTLCs reach 8,411,763 sat, and recognising them before `unclaimed` books the
+liability takes the worst case to −1,421,626 sat/h.
+
+Its signature, if it recurs: a firing that clears well inside the window length. Real
+drift cannot do that. The alert context carries `firstAt` / `lastAt` — the two
+observations actually compared — so bracket those in
+`scripts/verify-drift-window.sql`, which prints the drift level per tick beside
+`proofs_pending` and `unsettled_out` and flags each tick's excursion from its
+neighbours. A negative excursion tracking `unsettled_out` with proofs flat is an HTLC
+with no proofs behind it; a positive one moving with `d_proofs_pending` is a melt.
 
 ### Collector
 

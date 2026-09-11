@@ -2,6 +2,48 @@ import { Rule, RuleDefaults, formatSat, numParam, satParam } from './types'
 import { config } from '../config'
 
 /**
+ * One reconciliation row reduced to the single number the drift rule compares.
+ *
+ * `Remaining delta` is a difference of levels, so every term that is subtracted
+ * from the delta is subtracted from the level here and the two definitions stay
+ * one definition. Exported for the endpoint-selection test.
+ */
+export interface DriftRow {
+    ownCapital: bigint
+    unclaimed: bigint
+    depositsAwaitingCredit: bigint
+    dustReceived: bigint
+    coldStorage: bigint
+    provablyUnspendable: bigint
+    mintFeesCollected: bigint
+    observation: { observedAt: Date }
+}
+
+export function driftLevel(r: DriftRow): bigint {
+    return (
+        r.ownCapital -
+        r.unclaimed -
+        r.depositsAwaitingCredit -
+        r.dustReceived -
+        r.coldStorage -
+        r.provablyUnspendable -
+        r.mintFeesCollected
+    )
+}
+
+/**
+ * The row in `block` whose level is the median.
+ *
+ * A real row, not a synthesised average, so every figure the alert quotes —
+ * own capital, unclaimed, the timestamp — comes from one consistent observation
+ * and can be looked up in the dashboard. Averaging the components separately
+ * would produce a breakdown that does not add up to the total it explains.
+ */
+export function medianRow<T extends DriftRow>(block: T[]): T {
+    return [...block].sort((a, b) => (driftLevel(a) < driftLevel(b) ? -1 : 1))[block.length >> 1]
+}
+
+/**
  * Reserve drift: the core solvency rule. See SPEC.md §3.
  *
  * Measures `Remaining delta` as a RATE over a fixed window rather than per-tick,
@@ -15,6 +57,107 @@ import { config } from '../config'
  *
  * Computed from the window endpoints, not by summing per-tick deltas, so gaps in
  * the series cannot accumulate error.
+ *
+ * ── Why the endpoints are block medians and not the outermost rows ───────────
+ *
+ * Because the series being measured is noisy on a tick timescale BY DESIGN, and
+ * two raw endpoints have no noise rejection at all. A 6h window holds ~72
+ * samples; reducing it to two and dividing turns any single odd sample into a
+ * six-hour "rate".
+ *
+ * Measured over 6,210 production ticks (21.5 days), the noise is not measurement
+ * error. It is real bookkeeping caught mid-transaction:
+ *
+ *   An outgoing HTLC with no proofs behind it — a forward, a rebalance, an
+ *   operator payment. DOMINANT, by a wide margin: an outgoing HTLC is open on
+ *   37.7% of ticks (median 4,914 sat, p95 122,226, max 1,824,758). It leaves
+ *   `channelLocal` the moment it locks and arrives nowhere totalNodeBalance()
+ *   counts, and nothing cancels it. In the per-tick excursion series this shows
+ *   as `excursion` tracking `-unsettled_out` almost exactly while proofsPending
+ *   sits flat on its stale residue.
+ *
+ *   A melt in flight. Rarer, but the source of the largest residual, and it is
+ *   structurally one-sided. The wallet must hand over proofs covering
+ *   amount + fee_reserve, and denominations mean it usually hands over MORE; the
+ *   whole overshoot — unused fee reserve included — only comes back to it as
+ *   fresh change proofs once the HTLC settles. Meanwhile `+ proofsPending` has
+ *   added the inputs back at FACE VALUE, so own capital over-reads by everything
+ *   the mint is going to return. Observed 2026-09-08: proofsPending 528,702
+ *   above its residue floor against 301,828 of HTLC actually in flight, an
+ *   over-read of ~227,000 sustained across the whole endpoint block.
+ *
+ *   Worse, the add-back does not need an HTLC at all to be wrong. It exists to
+ *   cancel the `channelLocal` drop of a payment in progress. Proofs that go
+ *   PENDING and then sit — a melt that stalls before routing, or one whose
+ *   payment failed and has not yet been returned to the wallet as UNSPENT —
+ *   produce the add-back with no drop to cancel, so the over-read is the full
+ *   proof value for as long as they sit there. That is the shape seen here: the
+ *   nearest PAID melt in that window settled in three seconds.
+ *
+ * Do NOT "fix" the first by adding unsettledLocal to totalNodeBalance. Tried and
+ * measured: incoming HTLCs are open on 14.4% of ticks and reach 8,411,763 sat, so
+ * it recognises inbound value before `unclaimed` books the liability and makes
+ * the worst case far worse (-1,421,626 sat/h against -308,585 today). The
+ * existing comment there is right.
+ *
+ * ── Choosing the block widths ────────────────────────────────────────────────
+ *
+ * A median rejects a transient only while the transient is a MINORITY of its
+ * block, so a block must be wider than twice the longest transient that can move
+ * the rate. Measured ceiling for a material one (>100k sat, either source): 18
+ * ticks = 1.5h, with p90 at 3-7 ticks.
+ *
+ * The two blocks are NOT the same width, because they cost different things. The
+ * leading block costs only span, which the rate divides out anyway. The trailing
+ * block is the only one that DELAYS DETECTION: a real loss is not visible until
+ * it covers more than half of it. So the leading block is bought generously and
+ * the trailing one sparingly.
+ *
+ * Replayed over the same 21.5 days, injecting a sudden 250,000 sat loss at 70
+ * points to time detection:
+ *
+ *                  false firings   detect   worst rate
+ *     6h   raw           12           5m     -308,585   <- what was shipped
+ *     6h   90m/90m        1          50m      -93,721
+ *     6h   90m/30m        1          20m      -77,566   <- chosen
+ *     48h  raw             3          10m      -38,036
+ *     48h  240m/240m       0         130m         -417
+ *     48h  240m/30m        0          25m       -1,377   <- chosen
+ *
+ * So the fix costs 15 minutes on an instantaneous loss, against 12 false
+ * CRITICALs and 3 false WARNINGs removed. 30m is the measured knee, not a round
+ * number: at 15m the 6h rule regresses to 5 false firings.
+ *
+ * A STEADY drain — what a leak actually looks like — is not delayed at all, and
+ * is sometimes found sooner. The median row sits at its block's midpoint, so the
+ * span shortens with it and the rate is computed over the span actually measured.
+ * Injected drains of 30,000 / 50,000 / 100,000 sat/h were detected within 15
+ * minutes either way, the 30,000 case 15 minutes FASTER than with raw endpoints.
+ * Only an instantaneous step pays, and only because half a trailing block must
+ * elapse before it is a majority.
+ *
+ *   48h rule: a 240m leading block clears the 1.5h ceiling with margin and
+ *             removes every replayed firing, 3 -> 0.
+ *
+ *   6h rule:  CANNOT clear it. Blocks are capped at a third of the window so they
+ *             never overlap, which is 2h here, and a 1.5h transient can still
+ *             carry a 2h block. 90m is where the benefit saturates.
+ *
+ * ponytail: the 6h rule keeps ~1 false CRITICAL per three weeks, floored by that
+ * cap, and both rules pay 15 minutes on an instantaneous loss. Removing either
+ * means correcting the identity rather than filtering it — subtracting what the
+ * mint owes back on PENDING proofs, which CDK can supply from melt_request joined
+ * to the PENDING melt_quote rows. That changes the core solvency identity and
+ * every stored row's meaning, so it wants its own change and its own backfill,
+ * not a rider on this one. A melt stuck long enough to trip it is anyway
+ * `mint_proofs_pending_high`'s subject, not this rule's.
+ *
+ * The signature of the residual, so it is recognisable: a firing that clears well
+ * inside the window length. Real drift cannot do that — a genuine step down holds
+ * a 6h window below the threshold for a full 6h. The 2026-09-09..11 episode was
+ * four such firings, each clearing in 15-70 minutes, while the 48h window over
+ * the same period measured -313,201 where four real -40,000 sat/h excursions
+ * would have put it near -2,000,000. They cancelled, so they were oscillation.
  *
  * The comparison baseline is NOT zero. The mint is legitimately over-capitalised
  * over time by Lightning routing fee income and by rounding Lightning fees up to
@@ -50,13 +193,36 @@ function makeReserveDriftRule(id: string, description: string, defaults: RuleDef
             // asserting "no drift" from two samples would be worse than nothing.
             if (rows.length < minSamples) return []
 
-            const first = rows[0]
-            const last = rows[rows.length - 1]
+            // Robust endpoints. Expressed in minutes rather than samples so they
+            // mean the same thing if the collection interval changes, and capped
+            // at a third of the window so the two blocks can never overlap on a
+            // short history (at minSamples each block is 1 row and this reduces to
+            // the old raw-endpoint behaviour exactly).
+            //
+            // Asymmetric on purpose — see the note above. The trailing block is
+            // the only one that delays detection, so it is bought sparingly.
+            const firstBlockMinutes = numParam(params, 'firstBlockMinutes', 90)
+            const lastBlockMinutes = numParam(params, 'lastBlockMinutes', 30)
+            const cap = Math.floor(rows.length / 3)
+            const blockOf = (minutes: number) =>
+                Math.max(1, Math.min(Math.ceil((minutes * 60_000) / config.collect.intervalMs), cap))
+            const firstBlock = blockOf(firstBlockMinutes)
+            const lastBlock = blockOf(lastBlockMinutes)
+
+            const first = medianRow(rows.slice(0, firstBlock))
+            const last = medianRow(rows.slice(rows.length - lastBlock))
             const elapsedMs = last.observation.observedAt.getTime() - first.observation.observedAt.getTime()
 
             // Guard against a window whose samples are all bunched at one end —
-            // a short span makes the rate wildly over-sensitive.
-            if (elapsedMs < windowHours * 3_600_000 * minSpanFraction) return []
+            // a short span makes the rate wildly over-sensitive. The median rows
+            // sit inside the window rather than at its edges, so the reachable
+            // span is shorter than windowHours by the two block widths; the
+            // fraction is measured against that, not against the nominal window.
+            const reachableMs = Math.max(
+                windowHours * 3_600_000 - (firstBlockMinutes + lastBlockMinutes) * 60_000,
+                (windowHours * 3_600_000) / 2,
+            )
+            if (elapsedMs < reachableMs * minSpanFraction) return []
 
             const deltaOwnCapital = last.ownCapital - first.ownCapital
             const deltaUnclaimed = last.unclaimed - first.unclaimed
@@ -140,6 +306,10 @@ function makeReserveDriftRule(id: string, description: string, defaults: RuleDef
                         unit,
                         windowHours,
                         samples: rows.length,
+                        firstBlockSamples: firstBlock,
+                        lastBlockSamples: lastBlock,
+                        firstAt: first.observation.observedAt.toISOString(),
+                        lastAt: last.observation.observedAt.toISOString(),
                         ratePerHourSat: (ratePerHour / 1000n).toString(),
                         remainingSat: (remaining / 1000n).toString(),
                         maxGapMs,
@@ -162,6 +332,9 @@ export const reserveDriftShort = makeReserveDriftRule(
         params: {
             windowHours: 6,
             minSamples: 4,
+            // Leading block capped at a third of the window in practice.
+            firstBlockMinutes: 90,
+            lastBlockMinutes: 30,
             expectedDriftSatPerHour: 0,
             toleranceSatPerHour: 20_000,
             clearToleranceSatPerHour: 10_000,
@@ -181,6 +354,10 @@ export const reserveDriftLong = makeReserveDriftRule(
         params: {
             windowHours: 48,
             minSamples: 24,
+            // Wider than 2x the 1.5h transient ceiling, so a transient can never
+            // be the majority of the leading block. Removes every replayed firing.
+            firstBlockMinutes: 240,
+            lastBlockMinutes: 30,
             expectedDriftSatPerHour: 0,
             toleranceSatPerHour: 2_000,
             clearToleranceSatPerHour: 1_000,

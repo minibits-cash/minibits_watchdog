@@ -55,9 +55,12 @@ neither side yet. In-flight HTLCs are worth reading here: they leave `channelLoc
 moment they lock and arrive nowhere reserves counts, which is the largest source of
 tick-to-tick noise in the reserve figures.
 
-Forwarding income is shown node-wide (today / week / month) because `FeeReport` reports
-it that way. Attributing it per channel needs `ForwardingHistory`, which is not
-collected.
+Forwarding income is shown node-wide because `FeeReport` reports it that way; attributing
+it per channel needs `ForwardingHistory`, which is not collected. Its three sums are
+**rolling windows ending now** — lnd's proto defines them as revenue collected "over the
+past 24 hrs / 1 week / 1 month" — not calendar periods, so they are labelled for the
+window they cover. The 7-day figure is the headline: a day is too short to be a trend and
+a month too slow to notice a channel going inactive.
 
 ## Setup
 

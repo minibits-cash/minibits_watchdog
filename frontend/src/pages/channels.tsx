@@ -3,7 +3,7 @@ import Link from 'next/link'
 import { getLatestObservation } from '@/lib/api'
 import { formatAge } from '@/lib/format'
 import { ChannelRow } from '@/components/ChannelRow'
-import type { LndChannel, LndChannelStatus, Observation } from '@/lib/types'
+import type { LndChannel, LndChannelStatus, LndFeeSums, Observation } from '@/lib/types'
 
 const POLL_MS = 30_000
 
@@ -27,36 +27,75 @@ function sortChannels(channels: LndChannel[]): LndChannel[] {
   )
 }
 
-function Totals({ channels }: { channels: LndChannel[] }) {
+const num = (v: number) => v.toLocaleString('en-US')
+
+function Card({
+  label,
+  value,
+  sub,
+  hint,
+}: {
+  label: string
+  value: string
+  sub?: string
+  hint?: string
+}) {
+  return (
+    <div
+      className="rounded-lg px-4 py-3"
+      style={{ border: '1px solid var(--viz-grid)', background: 'var(--viz-surface)' }}
+      title={hint}
+    >
+      <div className="text-xs" style={{ color: 'var(--viz-muted)' }}>
+        {label}
+      </div>
+      <div className="mt-1 text-lg tabular-nums" style={{ color: 'var(--viz-ink)' }}>
+        {value}
+      </div>
+      {sub && (
+        <div className="mt-0.5 text-xs tabular-nums" style={{ color: 'var(--viz-muted)' }}>
+          {sub}
+        </div>
+      )}
+    </div>
+  )
+}
+
+/**
+ * FeeReport's three sums are ROLLING windows, not calendar periods — lnd's proto
+ * defines them as revenue collected "over the past 24 hrs / 1 week / 1 month",
+ * measured back from now. Labelling them "this week" would be wrong on any day
+ * but Sunday, so they are named for the window they actually cover.
+ *
+ * The week is the headline because a day is too short to be a trend at this
+ * node's forwarding volume and a month is too slow to notice a channel going
+ * inactive.
+ */
+function Totals({ channels, fees }: { channels: LndChannel[]; fees: LndFeeSums | null }) {
   // Only channels lnd counts as open hold spendable balance; a closing one's
   // funds are in limbo and summing them here would overstate what can be paid.
   const open = channels.filter((c) => c.status === 'ACTIVE' || c.status === 'INACTIVE')
   const sum = (f: (c: LndChannel) => number) => open.reduce((t, c) => t + f(c), 0)
-  const num = (v: number) => v.toLocaleString('en-US')
-
-  const cells: [string, string][] = [
-    ['Channels', `${open.length} open, ${channels.length - open.length} pending`],
-    ['Capacity', `${num(sum((c) => c.capacitySat))} sat`],
-    ['Outbound (local)', `${num(sum((c) => c.localSat))} sat`],
-    ['Inbound (remote)', `${num(sum((c) => c.remoteSat))} sat`],
-  ]
 
   return (
     <div className="mb-5 grid grid-cols-2 gap-3 lg:grid-cols-4">
-      {cells.map(([label, value]) => (
-        <div
-          key={label}
-          className="rounded-lg px-4 py-3"
-          style={{ border: '1px solid var(--viz-grid)', background: 'var(--viz-surface)' }}
-        >
-          <div className="text-xs" style={{ color: 'var(--viz-muted)' }}>
-            {label}
-          </div>
-          <div className="mt-1 text-lg tabular-nums" style={{ color: 'var(--viz-ink)' }}>
-            {value}
-          </div>
-        </div>
-      ))}
+      <Card
+        label="Channels"
+        value={`${open.length} open`}
+        sub={`${channels.length - open.length} pending`}
+      />
+      <Card
+        label="Routing fees · past 7 days"
+        value={fees ? `${num(fees.weekSat)} sat` : '—'}
+        sub={fees ? `${num(fees.daySat)} past 24h · ${num(fees.monthSat)} past month` : undefined}
+        hint={
+          'Forwarding revenue for the whole node, over rolling windows ending now. ' +
+          'FeeReport does not break it down per channel — that needs ForwardingHistory, ' +
+          'which the watchdog does not collect. Each row shows its fee policy instead.'
+        }
+      />
+      <Card label="Outbound (local)" value={`${num(sum((c) => c.localSat))} sat`} />
+      <Card label="Inbound (remote)" value={`${num(sum((c) => c.remoteSat))} sat`} />
     </div>
   )
 }
@@ -120,17 +159,6 @@ export default function Channels() {
         </div>
       )}
 
-      {fees && (
-        <div className="mb-5 text-xs" style={{ color: 'var(--viz-muted)' }}>
-          Forwarding income, node-wide: {fees.daySat.toLocaleString('en-US')} sat today ·{' '}
-          {fees.weekSat.toLocaleString('en-US')} sat this week ·{' '}
-          {fees.monthSat.toLocaleString('en-US')} sat this month.{' '}
-          <span title="FeeReport reports forwarding income for the node, not per channel. Attributing it to a channel needs ForwardingHistory, which the watchdog does not collect.">
-            Per-channel earnings are not available — only the fee policy shown on each row.
-          </span>
-        </div>
-      )}
-
       {channels === null ? (
         <div className="rounded-lg px-4 py-8 text-center text-sm" style={{ color: 'var(--viz-muted)' }}>
           {!loaded
@@ -145,7 +173,7 @@ export default function Channels() {
         </div>
       ) : (
         <>
-          <Totals channels={channels} />
+          <Totals channels={channels} fees={fees} />
           <div className="flex flex-col gap-2">
             {sortChannels(channels).map((c) => (
               <ChannelRow key={c.channelPoint || c.chanId} c={c} />

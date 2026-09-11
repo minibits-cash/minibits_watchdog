@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import clsx from 'clsx'
 import type { LndChannel, LndChannelStatus } from '@/lib/types'
 
@@ -23,6 +24,55 @@ const sat = (v: number | null) => (v === null ? '—' : v.toLocaleString('en-US'
 function peerLabel(c: LndChannel): string {
   if (c.peerAlias) return c.peerAlias
   return c.peer ? `${c.peer.slice(0, 10)}…${c.peer.slice(-4)}` : 'unknown peer'
+}
+
+/**
+ * The peer label, click to copy the full pubkey — the alias is what you read and
+ * the pubkey is what you paste into `lncli` or an explorer, so the visible text
+ * and the copied text are deliberately not the same thing.
+ *
+ * The full pubkey stays in `title` regardless. The Clipboard API needs a secure
+ * context, which localhost is, but the dashboard reached over a tunnel at a bare
+ * LAN address is not — there the write rejects, and a tooltip you can select by
+ * hand is the difference between degraded and useless.
+ */
+function PeerLabel({ c }: { c: LndChannel }) {
+  const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle')
+
+  if (!c.peer) {
+    return (
+      <span className="text-sm font-medium" style={{ color: 'var(--viz-ink)' }}>
+        unknown peer
+      </span>
+    )
+  }
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(c.peer)
+      setState('copied')
+    } catch {
+      setState('failed')
+    }
+    setTimeout(() => setState('idle'), 1500)
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={copy}
+      title={`${c.peer}\nClick to copy`}
+      className="rounded text-sm font-medium underline decoration-dotted underline-offset-2 hover:decoration-solid"
+      style={{ color: 'var(--viz-ink)' }}
+    >
+      {peerLabel(c)}
+      {state !== 'idle' && (
+        <span className="ml-1.5 text-[11px] font-normal" style={{ color: 'var(--viz-muted)' }}>
+          {state === 'copied' ? 'copied' : 'copy failed'}
+        </span>
+      )}
+    </button>
+  )
 }
 
 /**
@@ -84,9 +134,7 @@ export function ChannelRow({ c }: { c: LndChannel }) {
           >
             {STATUS_LABELS[c.status]}
           </span>
-          <span className="text-sm font-medium" style={{ color: 'var(--viz-ink)' }}>
-            {peerLabel(c)}
-          </span>
+          <PeerLabel c={c} />
           {c.private && (
             <span className="text-[11px]" style={{ color: 'var(--viz-muted)' }}>
               private

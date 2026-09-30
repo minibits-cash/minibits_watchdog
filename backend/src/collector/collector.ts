@@ -2,8 +2,8 @@ import prisma from '../utils/prismaClient'
 import { config } from '../config'
 import { log } from '../services/logService'
 import { runSource, SourceResult } from '../sources/types'
-import { LndSource, LndReading } from '../sources/lnd/lndSource'
-import { MintSource, MintReading } from '../sources/mint/mintSource'
+import { LndSource, LndReading, lookupOutgoingPayment } from '../sources/lnd/lndSource'
+import { MintSource, MintReading, MeltInFlight } from '../sources/mint/mintSource'
 import { writeReconciliation } from './reconciliation'
 import { evaluateRules } from '../alerts/engine'
 import { pingHeartbeat } from '../services/heartbeat'
@@ -48,6 +48,10 @@ export async function runTick(): Promise<number> {
                 ? runSource(mintSource, config.collect.sourceTimeoutMs)
                 : skipped<MintReading>(),
         ])
+
+        if (mint.status === 'OK' && mint.data) {
+            await annotateMeltsWithLnd(mint.data, lnd.status === 'OK')
+        }
 
         const readAts = [lnd, mint].filter((r) => r.status === 'OK').map((r) => r.readAt.getTime())
         const skewMs =
@@ -140,6 +144,29 @@ export async function runTick(): Promise<number> {
     } finally {
         running = false
     }
+}
+
+/**
+ * Asks LND what became of every open bolt11 melt, so the stuck-melt rules can
+ * tell a payment still routing from one CDK will never resolve.
+ *
+ * Done here rather than in either source because it needs both: the melt list
+ * comes from the mint, the answer from LND. With LND down the melts are marked
+ * UNAVAILABLE instead of being looked up, so the rules freeze rather than read
+ * an outage as "LND never saw these payments".
+ */
+async function annotateMeltsWithLnd(reading: MintReading, lndUp: boolean): Promise<void> {
+    const melts = reading.units
+        .flatMap((u) => (u.raw.meltsInFlight as MeltInFlight[] | undefined) ?? [])
+        .filter((m) => m.paymentHash)
+
+    // ponytail: at most 50 lookups a tick, oldest first. A backlog beyond that is
+    // already mint_melt_requests_stuck's to report; raise the cap if it ever matters.
+    await Promise.all(
+        melts.slice(0, 50).map(async (m) => {
+            m.lnd = lndUp ? await lookupOutgoingPayment(m.paymentHash!) : { status: 'UNAVAILABLE' }
+        }),
+    )
 }
 
 function toLndSnapshot(r: LndReading) {

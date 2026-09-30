@@ -9,6 +9,7 @@ import {
     KEYSET_BREAKDOWN,
     PROOFS_PENDING,
     MELT_QUOTES_PENDING,
+    MELTS_IN_FLIGHT,
     TRANSIENT_TABLES,
     TABLE_ACCESS,
     ONCHAIN_QUOTE_DISCOVERY,
@@ -20,6 +21,7 @@ import {
 } from './mintQueries'
 import { readWalletBalance, MintWalletBalance } from './mintRpcClient'
 import { collectOnchainDeposits, WalletMovement } from './onchainDeposits'
+import type { OutgoingPaymentStatus } from '../lnd/lndSource'
 
 /** Watermark keys for the on-chain accumulators. */
 const ONCHAIN_DISCOVERY = 'onchain_quote_discovery'
@@ -156,6 +158,28 @@ export interface MintUnitReading {
     meltRequestsInFlight: number
     meltRequestsInputsAmount: bigint
     raw: Record<string, unknown>
+}
+
+/**
+ * One melt still holding proofs (a melt_request row), carried in `raw` for the
+ * stuck-melt rules. Amounts in SAT and JSON-safe, because it is stored as-is.
+ *
+ * `lnd` is filled in by the collector after both sources have run: it is LND's
+ * view of the payment, which the mint source cannot see.
+ */
+export interface MeltInFlight {
+    quoteId: string
+    unit: string
+    quoteState: string
+    amountSat: string
+    inputsSat: string
+    createdAt: number
+    paymentMethod: string
+    /** Only for bolt11 melts looked up by payment hash — the only kind LND can answer for. */
+    paymentHash: string | null
+    sagaState: string | null
+    hasFinalization: boolean
+    lnd?: OutgoingPaymentStatus
 }
 
 export interface MintReading {
@@ -295,12 +319,13 @@ export class MintSource implements Source<MintReading> {
             throw new MintPermissionError(denied)
         }
 
-        const [keysets, breakdown, pendingProofs, pendingMelts, transient, payments, issued] =
+        const [keysets, breakdown, pendingProofs, pendingMelts, meltsInFlight, transient, payments, issued] =
             await Promise.all([
                 pool.query(KEYSET_TOTALS),
                 pool.query(KEYSET_BREAKDOWN),
                 pool.query(PROOFS_PENDING),
                 pool.query(MELT_QUOTES_PENDING),
+                pool.query(MELTS_IN_FLIGHT),
                 pool.query(TRANSIENT_TABLES),
                 this.ledgerTotal('mint_quote_payments'),
                 this.ledgerTotal('mint_quote_issued'),
@@ -459,8 +484,25 @@ export class MintSource implements Source<MintReading> {
             u.meltFeeReserve = satToMsat(row.fee_reserve)
         }
 
+        const melts: MeltInFlight[] = (meltsInFlight.rows as any[]).map((r) => ({
+            quoteId: String(r.quote_id),
+            unit: String(r.unit),
+            quoteState: String(r.quote_state),
+            amountSat: String(r.amount),
+            inputsSat: String(r.inputs_amount),
+            createdAt: Number(r.created_time),
+            paymentMethod: String(r.payment_method),
+            paymentHash:
+                r.payment_method === 'bolt11' && r.lookup_kind === 'payment_hash' ? String(r.lookup_id) : null,
+            sagaState: r.saga_state === null ? null : String(r.saga_state),
+            hasFinalization: Boolean(r.has_finalization),
+        }))
+
         for (const u of byUnit.values()) {
             u.raw = {
+                // Every open melt of this unit. Small: after the 2026-09-30
+                // cleanup the steady state is zero or one row.
+                meltsInFlight: melts.filter((m) => m.unit === u.unit),
                 ledger: { payments: payments.toString(), issued: issued.toString() },
                 transient: t,
                 unknownTables,

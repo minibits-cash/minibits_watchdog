@@ -152,10 +152,28 @@ describes what the system does and how to run it.
   `loadConfigs` rather than reimplementing it — a reimplementation could drift silently.
 - **`mint_unreachable` names the actual failure** (permission, timeout, unreachable)
   rather than reporting all three as one condition.
-- **Thresholds are placeholders.** `reserve_drift_*` uses hand-picked numbers, and
-  `mint_proofs_pending_high` is deliberately set above the observed baseline so it is
-  insensitive rather than noisy. Calibrate against real history before trusting either
-  direction.
+- **Thresholds are placeholders.** `reserve_drift_*` uses hand-picked numbers.
+  Calibrate against real history before trusting either direction.
+  `mint_proofs_pending_high` (100k) and `mint_melt_requests_stuck` (10) were tightened
+  once the 2026-09-30 cleanup took the stuck residue from 183,776 sat / 29 rows to zero;
+  the old values sat above that residue and never fired on it.
+
+## Stuck melts
+
+- **CDK 0.17.7 has several paths on which a melt stays PENDING forever**, and a mint
+  restart resolves none of them: quote no longer PENDING but `melt_request` still
+  present, no saga, LND has no record (`cdk-lnd` maps NotFound to `Unknown`, which
+  recovery skips), LND FAILED without `finalization_data`. 29 such melts held
+  179,410 sat for up to seven months before the 2026-09-30 manual cleanup. Each
+  silently inflated own capital, because `+ Proofs pending` adds back proofs that will
+  never leave.
+- **`mint_melt_unresolvable` treats LND NOT_FOUND as terminal, which CDK does not.**
+  That is safe after the grace period because CDK dispatches inside the melt request
+  and never retries. UNAVAILABLE (LND unreachable) freezes the rule instead — reading an
+  outage as NOT_FOUND would page CRITICAL for every open melt.
+- **`mint_melt_inflight_long` fires once per melt and never repeats.** An HTLC can
+  legitimately stay in flight for days (peer force-close, hold invoice), and CDK closes
+  the melt itself when LND resolves it, so a standing alarm would only nag.
 - **Notifier redaction defaults to `true` per transport.** A public ntfy topic and a
   mailbox on your own domain are different exposures; disclosure should be deliberate, so
   an unset variable errs toward privacy.

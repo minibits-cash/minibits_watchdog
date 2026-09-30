@@ -1,5 +1,6 @@
 import { Rule, RuleFinding, formatSat, numParam, satParam } from './types'
 import { config } from '../config'
+import type { MeltInFlight } from '../sources/mint/mintSource'
 
 export const mintUnreachable: Rule = {
     id: 'mint_unreachable',
@@ -156,9 +157,11 @@ export const mintKeysetChange: Rule = {
  * permanent residue spanning many months, so a rule on it would fire a large
  * batch of alerts on historical junk at first run.
  *
- * The default threshold needs calibrating against real data (SPEC.md §12 step 9)
- * — it is set above the observed baseline so it does not fire on day one, which
- * means it is currently insensitive rather than wrong.
+ * Was 500,000 sat, set above a stuck residue that reached 183,776 sat. The
+ * 2026-09-30 cleanup took the baseline to near zero (only melts genuinely in
+ * flight), so 100,000 is now well above normal and still catches accumulation.
+ * Individual stuck melts are mint_melt_unresolvable's; this is the aggregate
+ * backstop for anything that rule cannot classify.
  */
 export const proofsPendingHigh: Rule = {
     id: 'mint_proofs_pending_high',
@@ -168,11 +171,11 @@ export const proofsPendingHigh: Rule = {
         forEvaluations: 3,
         clearEvaluations: 3,
         cooldownSeconds: 3600,
-        params: { thresholdSat: 500_000 },
+        params: { thresholdSat: 100_000 },
     },
     async evaluate({ observation, params }) {
         const findings: RuleFinding[] = []
-        const threshold = satParam(params, 'thresholdSat', 500_000)
+        const threshold = satParam(params, 'thresholdSat', 100_000)
 
         if (!observation.mints?.length) return null
 
@@ -197,11 +200,13 @@ export const meltRequestsStuck: Rule = {
         severity: 'WARNING',
         forEvaluations: 3,
         clearEvaluations: 3,
-        params: { maxRows: 25 },
+        // Was 25, above 29 rows of stuck residue; after the 2026-09-30 cleanup
+        // the steady state is 0–1 rows.
+        params: { maxRows: 10 },
     },
     async evaluate({ observation, params }) {
         const findings: RuleFinding[] = []
-        const max = numParam(params, 'maxRows', 25)
+        const max = numParam(params, 'maxRows', 10)
 
         if (!observation.mints?.length) return null
 
@@ -213,6 +218,189 @@ export const meltRequestsStuck: Rule = {
                 detail: `${formatSat(BigInt(m.meltRequestsInputsAmount))} sat of inputs committed`,
             })
             break
+        }
+        return findings
+    },
+}
+
+export type MeltVerdict = { kind: 'UNRESOLVABLE'; reason: string } | { kind: 'IN_FLIGHT' } | null
+
+/**
+ * Will CDK (0.17.7) ever close this melt by itself?
+ *
+ * Every UNRESOLVABLE branch is a path traced through CDK's own recovery code, and
+ * each one held proofs PENDING for weeks to months until the 2026-09-30 manual
+ * cleanup (24 released, 4 settled):
+ *
+ *   - quote not PENDING   — recovery only looks at PENDING quotes, so a quote
+ *                           that reached PAID/UNPAID with its melt_request still
+ *                           present keeps the proofs forever (nutshell migration).
+ *   - no saga             — "No saga found for pending melt quote, cannot resume".
+ *   - LND NOT_FOUND       — cdk-lnd maps it to Unknown ("absence is not
+ *                           authoritative"), and recovery skips Unknown forever.
+ *                           Expired, wrong-network and own-node invoices all land
+ *                           here: LND rejects them before creating a record.
+ *   - LND FAILED          — compensated only when the saga carries
+ *                           finalization_data, which a dispatch error never writes.
+ *   - LND SUCCEEDED       — should finalize within seconds; still open after the
+ *                           grace period means it did not.
+ *
+ * NOT_FOUND is safe to call terminal once the grace period has passed: CDK
+ * dispatches the payment inside the melt request itself and never retries.
+ *
+ * Only bolt11 melts looked up by payment hash can be judged against LND; on-chain
+ * melts are mint_onchain_melt_stuck's.
+ */
+export function classifyMelt(m: MeltInFlight, nowSec: number, graceSec: number): MeltVerdict {
+    if (m.paymentMethod !== 'bolt11') return null
+    // Inside the grace period CDK may still be mid-request on this melt.
+    if (nowSec - m.createdAt < graceSec) return null
+
+    if (m.quoteState !== 'PENDING') {
+        return {
+            kind: 'UNRESOLVABLE',
+            reason: `quote is ${m.quoteState} but its melt_request still holds the proofs — CDK only resumes PENDING quotes`,
+        }
+    }
+    if (m.sagaState === null) {
+        return { kind: 'UNRESOLVABLE', reason: 'the melt has no saga, so CDK cannot resume it' }
+    }
+    if (m.sagaState !== 'payment_attempted' || !m.lnd) return null
+
+    switch (m.lnd.status) {
+        case 'IN_FLIGHT':
+            return { kind: 'IN_FLIGHT' }
+        case 'NOT_FOUND':
+            return {
+                kind: 'UNRESOLVABLE',
+                reason: 'LND never started this payment — CDK reads that as Unknown and waits forever',
+            }
+        case 'FAILED':
+            return {
+                kind: 'UNRESOLVABLE',
+                reason: m.hasFinalization
+                    ? `LND reports FAILED (${m.lnd.reason}) but CDK has not rolled it back`
+                    : `LND reports FAILED (${m.lnd.reason}) and the saga has no finalization_data — CDK never rolls that back`,
+            }
+        case 'SUCCEEDED':
+            return {
+                kind: 'UNRESOLVABLE',
+                reason: 'LND reports SUCCEEDED but CDK never finalized it — the proofs should be SPENT and the quote PAID',
+            }
+        default:
+            return null
+    }
+}
+
+/**
+ * The open melts of every unit, or null when this tick cannot judge them: a
+ * snapshot from before the list was collected, or LND unreachable. Null freezes
+ * the rule rather than letting "could not ask" resolve or raise anything.
+ */
+function meltsInFlight(observation: any): MeltInFlight[] | null {
+    if (!observation.mints?.length) return null
+    const melts: MeltInFlight[] = []
+    for (const m of observation.mints) {
+        const list = m.raw?.meltsInFlight as MeltInFlight[] | undefined
+        if (!list) return null
+        melts.push(...list)
+    }
+    if (melts.some((m) => m.lnd?.status === 'UNAVAILABLE')) return null
+    return melts
+}
+
+function ageLabel(seconds: number): string {
+    const h = Math.floor(seconds / 3600)
+    return h >= 48 ? `${Math.floor(h / 24)}d` : h >= 1 ? `${h}h` : `${Math.floor(seconds / 60)}m`
+}
+
+export const meltUnresolvable: Rule = {
+    id: 'mint_melt_unresolvable',
+    description: 'A melt CDK will never close on its own — proofs held PENDING until resolved by hand',
+    defaults: {
+        severity: 'CRITICAL',
+        forEvaluations: 2,
+        clearEvaluations: 2,
+        // Needs a person, and nothing resolves it in the meantime — a daily
+        // reminder until someone does.
+        cooldownSeconds: 86_400,
+        notifyOnResolve: true,
+        params: { graceMinutes: 15 },
+    },
+    async evaluate({ observation, params }) {
+        const melts = meltsInFlight(observation)
+        if (!melts) return null
+
+        const now = Math.floor(observation.observedAt.getTime() / 1000)
+        const grace = numParam(params, 'graceMinutes', 15) * 60
+        const findings: RuleFinding[] = []
+
+        for (const m of melts) {
+            const v = classifyMelt(m, now, grace)
+            if (v?.kind !== 'UNRESOLVABLE') continue
+            findings.push({
+                dedupeKey: m.quoteId,
+                title: `Melt ${m.quoteId.slice(0, 13)} will never resolve: ${Number(m.inputsSat).toLocaleString('en-US')} sat held PENDING`,
+                detail:
+                    `${v.reason}. Quote ${m.quoteId} (${m.unit}), ${Number(m.amountSat).toLocaleString('en-US')} sat, ` +
+                    `open for ${ageLabel(now - m.createdAt)}. Restarting the mint does not help. Resolve it in the ` +
+                    `mint database the way CDK itself would: release the proofs if the payment never happened, ` +
+                    `mark them SPENT if it did. Until then own capital is overstated by the held amount.`,
+                context: {
+                    quoteId: m.quoteId,
+                    quoteState: m.quoteState,
+                    sagaState: m.sagaState,
+                    lnd: m.lnd ?? null,
+                    inputsSat: m.inputsSat,
+                },
+            })
+        }
+        return findings
+    },
+}
+
+/**
+ * A payment LND is still routing, past the point where that is normal.
+ *
+ * Fires ONCE per melt and never repeats. An HTLC can legitimately stay in flight
+ * for days — a peer force-closing, a hold invoice — and CDK will close the melt
+ * itself when LND resolves it, so a standing alarm would only nag. It resolves
+ * silently when the melt closes. If LND's answer turns into one CDK cannot act
+ * on, mint_melt_unresolvable takes over.
+ */
+export const meltInFlightLong: Rule = {
+    id: 'mint_melt_inflight_long',
+    description: 'A melt payment still in flight in LND well past the normal time',
+    defaults: {
+        severity: 'WARNING',
+        forEvaluations: 1,
+        clearEvaluations: 1,
+        // EVENT-like: one notification per melt. The cooldown is effectively
+        // infinite so it never re-notifies while the payment stays in flight.
+        cooldownSeconds: 315_360_000,
+        notifyOnResolve: false,
+        params: { maxAgeMinutes: 60 },
+    },
+    async evaluate({ observation, params }) {
+        const melts = meltsInFlight(observation)
+        if (!melts) return null
+
+        const now = Math.floor(observation.observedAt.getTime() / 1000)
+        const maxAge = numParam(params, 'maxAgeMinutes', 60) * 60
+        const findings: RuleFinding[] = []
+
+        for (const m of melts) {
+            if (now - m.createdAt < maxAge) continue
+            if (classifyMelt(m, now, 0)?.kind !== 'IN_FLIGHT') continue
+            findings.push({
+                dedupeKey: m.quoteId,
+                title: `Melt ${m.quoteId.slice(0, 13)} still in flight after ${ageLabel(now - m.createdAt)}: ${Number(m.inputsSat).toLocaleString('en-US')} sat held`,
+                detail:
+                    `LND is still routing the payment for quote ${m.quoteId} (${m.unit}). CDK will settle or roll ` +
+                    `it back when LND resolves it — this is reported once, not repeated. A stuck HTLC resolves at ` +
+                    `its timeout block at the latest.`,
+                context: { quoteId: m.quoteId, inputsSat: m.inputsSat },
+            })
         }
         return findings
     },
@@ -918,6 +1106,8 @@ export const mintRules = [
     mintKeysetChange,
     proofsPendingHigh,
     meltRequestsStuck,
+    meltUnresolvable,
+    meltInFlightLong,
     onchainMeltStuck,
     walletRpcUnreachable,
     walletLedgerDivergence,

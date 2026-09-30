@@ -445,3 +445,56 @@ export class LndSource implements Source<LndReading> {
 export function totalNodeBalance(r: LndReading): bigint {
     return r.channelLocal + r.onchainTotal + r.limbo
 }
+
+/**
+ * LND's view of one outgoing payment, for the stuck-melt rules.
+ *
+ * NOT_FOUND and UNAVAILABLE are kept apart deliberately: the first is an answer
+ * ("LND never started this payment"), the second is the absence of one, and
+ * reading an LND outage as NOT_FOUND would raise a CRITICAL for every open melt.
+ */
+export type OutgoingPaymentStatus =
+    | { status: 'IN_FLIGHT' | 'SUCCEEDED' | 'NOT_FOUND' | 'UNAVAILABLE' }
+    | { status: 'FAILED'; reason: string }
+
+const GRPC_NOT_FOUND = 5
+
+/**
+ * Current state of an outgoing payment. Read-only (offchain:read).
+ *
+ * TrackPaymentV2 sends the current state as its first update and then keeps
+ * streaming for as long as the payment is in flight — which can be days — so the
+ * stream is cancelled after that first update rather than awaited.
+ */
+export function lookupOutgoingPayment(paymentHash: string, timeoutMs = 5_000): Promise<OutgoingPaymentStatus> {
+    return new Promise((resolve) => {
+        let done = false
+        const finish = (s: OutgoingPaymentStatus) => {
+            if (done) return
+            done = true
+            clearTimeout(timer)
+            stream.cancel()
+            resolve(s)
+        }
+
+        const stream = getLndClient().router.trackPaymentV2({
+            paymentHash: Buffer.from(paymentHash, 'hex'),
+            noInflightUpdates: false,
+        })
+        const timer = setTimeout(() => finish({ status: 'UNAVAILABLE' }), timeoutMs)
+
+        stream.on('data', (p: any) => {
+            switch (String(p.status)) {
+                case 'SUCCEEDED':
+                    return finish({ status: 'SUCCEEDED' })
+                case 'FAILED':
+                    return finish({ status: 'FAILED', reason: String(p.failureReason) })
+                default: // IN_FLIGHT, INITIATED
+                    return finish({ status: 'IN_FLIGHT' })
+            }
+        })
+        stream.on('error', (e: any) => {
+            finish({ status: e?.code === GRPC_NOT_FOUND ? 'NOT_FOUND' : 'UNAVAILABLE' })
+        })
+    })
+}

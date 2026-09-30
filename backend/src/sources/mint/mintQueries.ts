@@ -80,6 +80,32 @@ export const TRANSIENT_TABLES = `
 `
 
 /**
+ * Every melt still holding proofs, one row each, for the stuck-melt rules.
+ *
+ * Anchored on melt_request — tiny, and emptied by both of CDK's exits (finalize
+ * and rollback) — so a row that lingers is exactly a melt CDK has not closed.
+ * melt_quote is joined by PK, saga_state by its quote_id index.
+ */
+export const MELTS_IN_FLIGHT = `
+    SELECT mr.quote_id                              AS quote_id,
+           mr.inputs_amount::bigint                 AS inputs_amount,
+           mq.unit                                  AS unit,
+           mq.state                                 AS quote_state,
+           mq.amount::bigint                        AS amount,
+           mq.created_time::bigint                  AS created_time,
+           mq.payment_method                        AS payment_method,
+           mq.request_lookup_id_kind                AS lookup_kind,
+           mq.request_lookup_id                     AS lookup_id,
+           s.state                                  AS saga_state,
+           (s.finalization_data IS NOT NULL)        AS has_finalization
+    FROM melt_request mr
+    JOIN melt_quote mq ON mq.id = mr.quote_id
+    LEFT JOIN saga_state s ON s.quote_id = mr.quote_id
+    ORDER BY mq.created_time
+    LIMIT 200
+`
+
+/**
  * Ledger tail sums for the watermark scheme. `id` is a monotonic integer PK with
  * a unique index, so both are index range scans.
  *

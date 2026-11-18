@@ -251,6 +251,7 @@ const EXPECTED_TABLES = new Set([
     'completed_operations',
     'keyset',
     'keyset_amounts',
+    'keyset_epoch', // CDK 0.18: single-row keyset counter, no amounts
     'kv_store',
     'melt_quote',
     'melt_request',

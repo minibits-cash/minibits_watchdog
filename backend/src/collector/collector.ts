@@ -214,6 +214,8 @@ function toMintSnapshot(u: MintReading['units'][number]) {
         feeCollected: u.feeCollected,
         proofsPending: u.proofsPending,
         proofsPendingCount: u.proofsPendingCount,
+        proofsPendingAged: u.proofsPendingAged,
+        proofsPendingAgedCount: u.proofsPendingAgedCount,
         unclaimedMintQuotes: u.unclaimedMintQuotes,
         unclaimedMintQuotesCount: null, // ledger tables carry amounts, not quote counts
         unclaimedOnchain: u.unclaimedOnchain,

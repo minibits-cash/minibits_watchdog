@@ -43,11 +43,17 @@ export const KEYSET_TOTALS = `
 /**
  * Proofs locked in an in-progress melt — the add-back term in the reconciliation
  * identity. Index: idx_proof_state_operation (state, operation_kind).
+ *
+ * $1 = age cutoff (unix sec). `aged` is the share that went PENDING before it:
+ * `proof.created_time` is set when the input proof is written, i.e. when the
+ * melt locks it. Only `aged` is alerted on — every melt passes through PENDING.
  */
 export const PROOFS_PENDING = `
     SELECT k.unit                          AS unit,
            count(*)::int                   AS n,
-           coalesce(sum(p.amount), 0)::bigint AS total
+           coalesce(sum(p.amount), 0)::bigint AS total,
+           count(*) FILTER (WHERE p.created_time <= $1::bigint)::int                    AS aged_n,
+           coalesce(sum(p.amount) FILTER (WHERE p.created_time <= $1::bigint), 0)::bigint AS aged
     FROM proof p
     JOIN keyset k ON k.id = p.keyset_id
     WHERE p.state = 'PENDING'

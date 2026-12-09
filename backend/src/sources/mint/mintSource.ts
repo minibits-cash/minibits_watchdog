@@ -60,6 +60,12 @@ const LEDGER_OVERLAP = 5000n
  */
 export const INFLIGHT_MELT_MAX_AGE_SEC = 86_400n
 
+/**
+ * Pending proofs younger than this are a melt doing its job; only older ones
+ * count towards mint_proofs_pending_high.
+ */
+export const PROOFS_PENDING_ALERT_AGE_SEC = 3600
+
 export interface KeysetRow {
     keysetId: string
     unit: string
@@ -78,6 +84,9 @@ export interface MintUnitReading {
     feeCollected: bigint
     proofsPending: bigint
     proofsPendingCount: number
+    /** Share of proofsPending locked longer than PROOFS_PENDING_ALERT_AGE_SEC. */
+    proofsPendingAged: bigint
+    proofsPendingAgedCount: number
     pendingMeltQuotes: bigint
     pendingMeltQuotesCount: number
     meltFeeReserve: bigint
@@ -324,7 +333,7 @@ export class MintSource implements Source<MintReading> {
             await Promise.all([
                 pool.query(KEYSET_TOTALS),
                 pool.query(KEYSET_BREAKDOWN),
-                pool.query(PROOFS_PENDING),
+                pool.query(PROOFS_PENDING, [Math.floor(Date.now() / 1000) - PROOFS_PENDING_ALERT_AGE_SEC]),
                 pool.query(MELT_QUOTES_PENDING),
                 pool.query(MELTS_IN_FLIGHT),
                 pool.query(TRANSIENT_TABLES),
@@ -398,6 +407,8 @@ export class MintSource implements Source<MintReading> {
                 feeCollected: satToMsat(row.fee_collected),
                 proofsPending: 0n,
                 proofsPendingCount: 0,
+                proofsPendingAged: 0n,
+                proofsPendingAgedCount: 0,
                 pendingMeltQuotes: 0n,
                 pendingMeltQuotesCount: 0,
                 meltFeeReserve: 0n,
@@ -475,6 +486,8 @@ export class MintSource implements Source<MintReading> {
             if (!u) continue
             u.proofsPending = satToMsat(row.total)
             u.proofsPendingCount = Number(row.n ?? 0)
+            u.proofsPendingAged = satToMsat(row.aged)
+            u.proofsPendingAgedCount = Number(row.aged_n ?? 0)
         }
 
         for (const row of pendingMelts.rows as any[]) {

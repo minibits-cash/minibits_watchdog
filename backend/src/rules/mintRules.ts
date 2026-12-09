@@ -162,10 +162,13 @@ export const mintKeysetChange: Rule = {
  * flight), so 100,000 is now well above normal and still catches accumulation.
  * Individual stuck melts are mint_melt_unresolvable's; this is the aggregate
  * backstop for anything that rule cannot classify.
+ *
+ * Counts only proofs PENDING longer than PROOFS_PENDING_ALERT_AGE_SEC (1h): a
+ * large melt in flight is normal and settles within minutes.
  */
 export const proofsPendingHigh: Rule = {
     id: 'mint_proofs_pending_high',
-    description: 'Proofs locked in PENDING above threshold',
+    description: 'Proofs locked in PENDING for over an hour, above threshold',
     defaults: {
         severity: 'WARNING',
         forEvaluations: 3,
@@ -180,11 +183,12 @@ export const proofsPendingHigh: Rule = {
         if (!observation.mints?.length) return null
 
         for (const m of observation.mints) {
-            const pending = BigInt(m.proofsPending)
+            // Absent on observations collected before the field existed.
+            const pending = BigInt(m.proofsPendingAged ?? 0)
             if (pending < threshold) continue
             findings.push({
                 dedupeKey: m.unit,
-                title: `${formatSat(pending)} sat of proofs pending (${m.proofsPendingCount} proofs, ${m.unit})`,
+                title: `${formatSat(pending)} sat of proofs pending over 1h (${m.proofsPendingAgedCount} proofs, ${m.unit})`,
                 detail: `Threshold ${formatSat(threshold)} sat. Sustained growth here indicates melts not completing.`,
                 context: { unit: m.unit, pendingSat: (pending / 1000n).toString() },
             })

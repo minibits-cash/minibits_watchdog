@@ -127,6 +127,10 @@ model MintSnapshot {
   // They are verified instead by the weekly ledger drift check (§4.2).
   proofsPending      BigInt
   proofsPendingCount Int
+  // Subset of the above pending for over an hour — what mint_proofs_pending_high
+  // alerts on, so an ordinary in-progress melt does not trip it.
+  proofsPendingAged      BigInt @default(0)
+  proofsPendingAgedCount Int    @default(0)
 
   // Derived from the append-only ledger tables (sum of payments − sum of
   // issuance), not from mint_quote, which has no index for the predicate.
